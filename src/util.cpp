@@ -192,4 +192,75 @@ bool ReplayCache::check_and_record(const std::string &id, int64_t expires_ms) {
   return false;
 }
 
+bool loopback_host(const std::string &host) { return host == "localhost" || host == "127.0.0.1" || host == "::1"; }
+
+UrlParts split_url(const std::string &raw) {
+  UrlParts u;
+  auto scheme = raw.find("://");
+  if (scheme == std::string::npos) return u;
+  u.scheme = raw.substr(0, scheme);
+  size_t host_at = scheme + 3;
+  auto path_at = raw.find('/', host_at);
+  std::string hostport = path_at == std::string::npos ? raw.substr(host_at) : raw.substr(host_at, path_at - host_at);
+  std::string rest = path_at == std::string::npos ? "" : raw.substr(path_at);
+  auto q = rest.find('?');
+  if (q == std::string::npos) {
+    u.path = rest;
+  } else {
+    u.path = rest.substr(0, q);
+    u.query = rest.substr(q + 1);
+  }
+  if (!hostport.empty() && hostport[0] == '[') {
+    auto end = hostport.find(']');
+    if (end != std::string::npos) {
+      u.host = hostport.substr(1, end - 1);
+      if (end + 1 < hostport.size() && hostport[end + 1] == ':') u.port = hostport.substr(end + 2);
+    }
+  } else {
+    auto colon = hostport.rfind(':');
+    if (colon != std::string::npos) {
+      u.host = hostport.substr(0, colon);
+      u.port = hostport.substr(colon + 1);
+    } else {
+      u.host = hostport;
+    }
+  }
+  return u;
+}
+
+std::string join_url(const UrlParts &u) {
+  std::string host = u.host.find(':') != std::string::npos ? "[" + u.host + "]" : u.host;
+  std::string out = u.scheme + "://" + host;
+  if (!u.port.empty()) out += ":" + u.port;
+  out += u.path;
+  if (!u.query.empty()) out += "?" + u.query;
+  return out;
+}
+
+std::string on_port(const std::string &raw, int port) {
+  UrlParts u = split_url(raw);
+  if (u.host.empty() || !loopback_host(u.host)) return raw;
+  u.port = itoa_i(port);
+  return join_url(u);
+}
+
+std::string move_origin(const std::string &value, const std::string &public_url) {
+  std::string base_raw = public_url;
+  if (base_raw.empty() || base_raw.back() != '/') base_raw.push_back('/');
+  UrlParts base = split_url(base_raw);
+  UrlParts next = split_url(value);
+  if (base.scheme.empty() || next.scheme.empty()) return value;
+  next.scheme = base.scheme;
+  next.host = base.host;
+  next.port = base.port;
+  return join_url(next);
+}
+
+std::pair<std::string, std::string> endpoints_for(const std::string &realm, const std::string &reply,
+                                                  const std::string &public_url, bool given, int port) {
+  if (given && !public_url.empty()) return {move_origin(realm, public_url), move_origin(reply, public_url)};
+  if (port > 0) return {on_port(realm, port), on_port(reply, port)};
+  return {realm, reply};
+}
+
 }  // namespace iya::wsfed

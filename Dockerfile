@@ -6,9 +6,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
-RUN cmake -S . -B build && cmake --build build && ctest --test-dir build --output-on-failure
+RUN cmake -S . -B build -DIYA_WSFED_PEP=ON && cmake --build build && ctest --test-dir build --output-on-failure
 # The installed package, static and shared, consumed through find_package.
 RUN sh tests/package/check.sh iya_wsfed iya_wsfed IYA_WSFED
+# The same library without the embedded PEP (-DIYA_WSFED_PEP=OFF): it builds
+# without iya-pep-c, its suite runs (a pep section is refused at load), and its
+# installed package names no iya_pep.
+RUN cmake -S . -B build-nopep -DIYA_WSFED_PEP=OFF && cmake --build build-nopep \
+ && ctest --test-dir build-nopep --output-on-failure \
+ && CHECK_CMAKE_ARGS=-DIYA_WSFED_PEP=OFF sh tests/package/check.sh iya_wsfed iya_wsfed IYA_WSFED build-nopep \
+ && ! find /tmp/pkg-static /tmp/pkg-shared -name 'libiya_pep*' | grep -q . \
+ && ! grep -rq iya_pep /tmp/pkg-shared/lib/cmake/iya_wsfed/iya_wsfedTargets.cmake \
+ && grep -q 'define IYA_WSFED_PEP 0' /tmp/pkg-shared/include/iya/wsfed_build.h \
+ && ! ldd /tmp/consumer-shared/consumer | grep -q libiya_pep
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -21,7 +31,7 @@ COPY cmake cmake
 COPY include include
 COPY src src
 COPY tests tests
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DIYA_WSFED_PEP=ON \
  && cmake --build build --target wsfed-caep wsfed-demo \
  && cmake --install build \
  && apt-get purge -y build-essential cmake pkg-config libssl-dev libxml2-dev \

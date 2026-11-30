@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <optional>
 
 namespace iya::wsfed {
 namespace {
@@ -167,24 +169,57 @@ Json pep_status_object(iya::pep::Pep *pep) {
   try {
     iya::pep::Status status = pep->GetStatus();
     out.type = Json::Object;
-    out.obj.emplace_back("name", obj_string(status.name));
-    out.obj.emplace_back("mode", obj_string(iya::pep::ModeName(status.mode)));
-    out.obj.emplace_back("application", obj_string(status.application));
-    out.obj.emplace_back("registered", obj_bool(status.registered));
-    out.obj.emplace_back("running", obj_bool(status.running));
-    out.obj.emplace_back("holdsPolicy", obj_bool(status.holds_policy));
-    out.obj.emplace_back("policyCount", obj_number(static_cast<long long>(status.policy_count)));
-    out.obj.emplace_back("syncToken", obj_string(status.sync_token));
-    out.obj.emplace_back("decisions", obj_number(static_cast<long long>(status.decisions)));
-    out.obj.emplace_back("allowed", obj_number(static_cast<long long>(status.allowed)));
-    out.obj.emplace_back("refused", obj_number(static_cast<long long>(status.refused)));
-    out.obj.emplace_back("unavailable", obj_number(static_cast<long long>(status.unavailable)));
-    out.obj.emplace_back("keyThumbprint", obj_string(status.key_thumbprint));
-    out.obj.emplace_back("lastError", obj_string(status.last_error));
-    out.obj.emplace_back("pdpUrl", obj_string(status.pdp_url));
-    out.obj.emplace_back("eventStream", obj_string(iya::pep::EventStreamName(status.event_stream)));
-    out.obj.emplace_back("eventsReceived", obj_number(static_cast<long long>(status.events_received)));
-    out.obj.emplace_back("catalogueSubjectProperties", obj_number(static_cast<long long>(status.catalogue_subject_properties)));
+    auto text = [&](const char *key, const std::string &value) { out.obj.emplace_back(key, obj_string(value)); };
+    auto flag = [&](const char *key, bool value) { out.obj.emplace_back(key, obj_bool(value)); };
+    auto count = [&](const char *key, uint64_t value) {
+      out.obj.emplace_back(key, obj_number(static_cast<long long>(value)));
+    };
+    // A time is whole milliseconds, or null until the thing has happened.
+    auto ms = [&](const char *key, const std::optional<std::chrono::milliseconds> &value) {
+      out.obj.emplace_back(key, value ? obj_number(static_cast<long long>(value->count())) : Json());
+    };
+    text("name", status.name);
+    text("mode", iya::pep::ModeName(status.mode));
+    text("application", status.application);
+    flag("registered", status.registered);
+    flag("running", status.running);
+    flag("holdsPolicy", status.holds_policy);
+    count("policyCount", status.policy_count);
+    text("syncToken", status.sync_token);
+    count("decisions", status.decisions);
+    count("allowed", status.allowed);
+    count("refused", status.refused);
+    count("unavailable", status.unavailable);
+    count("undischargeable", status.undischargeable);
+    count("recordsQueued", status.records_queued);
+    text("keyThumbprint", status.key_thumbprint);
+    text("lastError", status.last_error);
+    text("pdpUrl", status.pdp_url);
+    count("protocolVersion", status.protocol_version);
+    text("eventStream", iya::pep::EventStreamName(status.event_stream));
+    ms("uptime", status.uptime);
+    ms("sincePolicyUpdate", status.since_policy_update);
+    ms("sinceLastPull", status.since_last_pull);
+    ms("untilNextPull", status.until_next_pull);
+    ms("sinceLastHeartbeat", status.since_last_heartbeat);
+    ms("untilNextHeartbeat", status.until_next_heartbeat);
+    ms("sinceLastEvent", status.since_last_event);
+    text("catalogueToken", status.catalogue_token);
+    count("catalogueSubjectProperties", status.catalogue_subject_properties);
+    count("pulls", status.pulls);
+    count("pullsChanged", status.pulls_changed);
+    count("pullFailures", status.pull_failures);
+    count("heartbeats", status.heartbeats);
+    count("heartbeatFailures", status.heartbeat_failures);
+    count("registrations", status.registrations);
+    count("eventsReceived", status.events_received);
+    count("eventsIgnored", status.events_ignored);
+    count("recordsShipped", status.records_shipped);
+    count("recordsDropped", status.records_dropped);
+    count("permitCacheEntries", status.permit_cache_entries);
+    count("permitCacheHits", status.permit_cache_hits);
+    count("meanDecisionMicros", status.mean_decision_micros);
+    count("maxDecisionMicros", status.max_decision_micros);
   } catch (const std::exception &) {
     out.type = Json::Object;
     out.obj.clear();

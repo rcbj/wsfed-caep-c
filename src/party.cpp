@@ -72,19 +72,23 @@ struct RelyingParty::Impl {
   FullConfig config;
   IdpInfo idp;
   ReplayCache replay{10000};
+#if IYA_WSFED_PEP
   std::shared_ptr<iya::pep::Pep> pep;
+#endif
 };
 
 RelyingParty::RelyingParty(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 RelyingParty::RelyingParty(RelyingParty &&) noexcept = default;
 RelyingParty &RelyingParty::operator=(RelyingParty &&) noexcept = default;
 RelyingParty::~RelyingParty() {
+#if IYA_WSFED_PEP
   if (!impl_ || !impl_->pep) return;
   try {
     impl_->pep->Stop();
   } catch (const std::exception &) {
     // Stopping is best-effort: the process is already tearing the party down.
   }
+#endif
 }
 
 RelyingParty RelyingParty::Create(const std::string &json, const std::string &base_dir) {
@@ -92,7 +96,9 @@ RelyingParty RelyingParty::Create(const std::string &json, const std::string &ba
   auto impl = std::make_unique<Impl>();
   impl->config = resolve_config_json(parsed, base_dir);
   impl->idp = load_idp(impl->config);
+#if IYA_WSFED_PEP
   impl->pep = open_pep(impl->config, impl->idp.entity_id);
+#endif
   return RelyingParty(std::move(impl));
 }
 
@@ -106,7 +112,9 @@ RelyingParty RelyingParty::FromFile(const std::string &path, const std::string &
   auto impl = std::make_unique<Impl>();
   impl->config = read_config_file(path, overrides);
   impl->idp = load_idp(impl->config);
+#if IYA_WSFED_PEP
   impl->pep = open_pep(impl->config, impl->idp.entity_id);
+#endif
   return RelyingParty(std::move(impl));
 }
 
@@ -218,9 +226,10 @@ std::string RelyingParty::Metadata() const {
 }
 
 const Resolved &RelyingParty::config() const { return impl_->config.view; }
-iya::pep::Pep *RelyingParty::pep() const { return impl_ && impl_->pep ? impl_->pep.get() : nullptr; }
 const std::string &RelyingParty::SsfClientCertificatePem() const { return impl_->config.ssf_client_cert_pem; }
 const std::string &RelyingParty::SsfClientKeyPem() const { return impl_->config.ssf_client_key_pem; }
+#if IYA_WSFED_PEP
+iya::pep::Pep *RelyingParty::pep() const { return impl_ && impl_->pep ? impl_->pep.get() : nullptr; }
 iya::pep::Decision RelyingParty::Decide(const LoginResult &login, const iya::pep::Access &access) const {
   return decide_login(impl_ && impl_->pep ? impl_->pep.get() : nullptr, login, access, nullptr, "");
 }
@@ -228,6 +237,7 @@ iya::pep::Decision RelyingParty::DecideSession(const SignalsReceiver &receiver, 
                                                const LoginResult &login, const iya::pep::Access &access) const {
   return decide_login(impl_ && impl_->pep ? impl_->pep.get() : nullptr, login, access, &receiver, local_id);
 }
+#endif
 std::string RelyingParty::IdpEntityId() const { return impl_->idp.entity_id; }
 std::string RelyingParty::PassiveEndpoint() const { return impl_->idp.passive; }
 std::vector<std::string> RelyingParty::TokenTypesOffered() const { return impl_->idp.token_types; }

@@ -17,6 +17,7 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <tuple>
 
 namespace iya::wsfed {
 namespace {
@@ -164,78 +165,6 @@ std::string token_url(size_t n) {
   return b64url_encode(buf.data(), buf.size());
 }
 
-bool loopback_host(const std::string &host) { return host == "localhost" || host == "127.0.0.1" || host == "::1"; }
-
-struct UrlParts {
-  std::string scheme;
-  std::string host;
-  std::string port;
-  std::string path;
-  std::string query;
-};
-
-UrlParts split_url(const std::string &raw) {
-  UrlParts u;
-  auto scheme = raw.find("://");
-  if (scheme == std::string::npos) return u;
-  u.scheme = raw.substr(0, scheme);
-  size_t host_at = scheme + 3;
-  auto path_at = raw.find('/', host_at);
-  std::string hostport = path_at == std::string::npos ? raw.substr(host_at) : raw.substr(host_at, path_at - host_at);
-  std::string rest = path_at == std::string::npos ? "" : raw.substr(path_at);
-  auto q = rest.find('?');
-  if (q == std::string::npos) {
-    u.path = rest;
-  } else {
-    u.path = rest.substr(0, q);
-    u.query = rest.substr(q + 1);
-  }
-  if (!hostport.empty() && hostport[0] == '[') {
-    auto end = hostport.find(']');
-    if (end != std::string::npos) {
-      u.host = hostport.substr(1, end - 1);
-      if (end + 1 < hostport.size() && hostport[end + 1] == ':') u.port = hostport.substr(end + 2);
-    }
-  } else {
-    auto colon = hostport.rfind(':');
-    if (colon != std::string::npos) {
-      u.host = hostport.substr(0, colon);
-      u.port = hostport.substr(colon + 1);
-    } else {
-      u.host = hostport;
-    }
-  }
-  return u;
-}
-
-std::string join_url(const UrlParts &u) {
-  std::string host = u.host.find(':') != std::string::npos ? "[" + u.host + "]" : u.host;
-  std::string out = u.scheme + "://" + host;
-  if (!u.port.empty()) out += ":" + u.port;
-  out += u.path;
-  if (!u.query.empty()) out += "?" + u.query;
-  return out;
-}
-
-std::string on_port(const std::string &raw, int port) {
-  UrlParts u = split_url(raw);
-  if (u.host.empty() || !loopback_host(u.host)) return raw;
-  u.port = itoa_i(port);
-  return join_url(u);
-}
-
-std::string move_origin(const std::string &value, const std::string &public_url) {
-  std::string base_raw = public_url;
-  if (base_raw.empty() || base_raw.back() != '/') base_raw.push_back('/');
-  UrlParts base = split_url(base_raw);
-  UrlParts next = split_url(value);
-  if (base.scheme.empty() || next.scheme.empty()) return value;
-  next.scheme = base.scheme;
-  next.host = base.host;
-  next.port = base.port;
-  return join_url(next);
-}
-
 std::string material_of(const std::string &value, const std::string &base) {
   if (value.find("-----BEGIN ") != std::string::npos) return value;
   std::string path = value;
@@ -355,8 +284,10 @@ struct DemoApp::Impl {
       }
     }
     out.obj.emplace_back("events", list);
+#if IYA_WSFED_PEP
     Json pep = pep_status_object(party.pep());
     if (pep.type == Json::Object) out.obj.emplace_back("pep", std::move(pep));
+#endif
     return json_dump(out);
   }
 
@@ -379,6 +310,15 @@ struct DemoApp::Impl {
       out.body = shell_page("<h1>Sign in</h1><p>Sign in to continue.</p>", nullptr);
       return out;
     }
+#if !IYA_WSFED_PEP
+    (void)action;
+    (void)resource_id;
+    out.status = 403;
+    out.body = shell_page("<h1>No decision</h1><p class=\"problem\">The PEP could not decide: this build has no embedded "
+                          "PEP (build with -DIYA_WSFED_PEP=ON).</p>",
+                          &who);
+    return out;
+#else
     iya::pep::Access access = iya::pep::Access::Of(action, resource_type, resource_id);
     iya::pep::Decision decision = receiver ? party.DecideSession(*receiver, sid, who, access) : party.Decide(who, access);
     out.status = decision.HttpStatus();
@@ -411,6 +351,7 @@ struct DemoApp::Impl {
     }
     out.body = shell_page(body, &who);
     return out;
+#endif
   }
 
   std::string pending(const std::string &value, int age) const {
@@ -432,7 +373,7 @@ DemoApp &DemoApp::operator=(DemoApp &&) noexcept = default;
 
 void DemoApp::StartSignals(const std::string &transmitter, int poll_interval_ms, const std::string &ca_pem,
                            const std::string &cert_pem, const std::string &key_pem, bool add_subjects,
-                           iya::pep::Pep *pep) {
+                           DemoPep *pep) {
   Impl *self = impl_.get();
   SignalsReceiver::Options options;
   options.poll_interval_ms = poll_interval_ms;
@@ -440,7 +381,11 @@ void DemoApp::StartSignals(const std::string &transmitter, int poll_interval_ms,
   options.tls_cert = cert_pem;
   options.tls_key = key_pem;
   options.add_subjects = add_subjects;
+#if IYA_WSFED_PEP
   options.pep = pep;
+#else
+  (void)pep;
+#endif
   auto receiver = std::make_unique<SignalsReceiver>(
       transmitter,
       [self](const std::vector<std::string> &ids, const SignalEvent &) {
@@ -516,7 +461,8 @@ DemoApp::Handled DemoApp::Handle(const std::string &method_in, const std::string
         if (!email.empty()) break;
       }
       impl_->receiver->Track(session_id, who.name_id, who.name_id_format ? *who.name_id_format : "",
-                             who.session_index ? *who.session_index : "", person, email);
+                             who.session_index ? *who.session_index : "", person, email,
+                             who.session_not_on_or_after_ms.value_or(0));
     }
     std::string next = "/";
     if (who.relay_state && who.relay_state->compare(0, 1, "/") == 0 && who.relay_state->compare(0, 2, "//") != 0) {
@@ -584,7 +530,11 @@ DemoApp::Handled DemoApp::Handle(const std::string &method_in, const std::string
     }
     out.headers.push_back({"content-type", "application/json"});
     out.headers.push_back({"cache-control", "no-store"});
+#if IYA_WSFED_PEP
     Json status = pep_status_object(impl_->party.pep());
+#else
+    Json status;
+#endif
     if (status.type != Json::Object) {
       status.type = Json::Object;
       status.obj.clear();
@@ -722,13 +672,7 @@ int DemoMain(int argc, char **argv) {
               Json raw = parse_json(raw_text);
               std::string realm = string_of(raw.get("realm"));
               std::string reply = string_of(raw.get("replyUrl"));
-              if (given && !public_url.empty()) {
-                realm = move_origin(realm, public_url);
-                reply = move_origin(reply, public_url);
-              } else if (port > 0) {
-                realm = on_port(realm, port);
-                reply = on_port(reply, port);
-              }
+              std::tie(realm, reply) = endpoints_for(realm, reply, public_url, given, port);
               Json overrides;
               overrides.type = Json::Object;
               if (!realm.empty()) overrides.obj.emplace_back("realm", obj_string(realm));
@@ -754,7 +698,11 @@ int DemoMain(int argc, char **argv) {
                 cert = material_of(string_of(raw.get("certificate")), base);
               }
               std::string ca = raw.get("idpCa") ? material_of(string_of(raw.get("idpCa")), base) : "";
-              iya::pep::Pep *pep = party.pep();
+#if IYA_WSFED_PEP
+              DemoPep *pep = party.pep();
+#else
+              DemoPep *pep = nullptr;
+#endif
               auto app = std::make_unique<DemoApp>(std::move(party));
               if (!signals_off && !transmitter.empty() && !key.empty() && !cert.empty()) {
                 int interval = 5000;

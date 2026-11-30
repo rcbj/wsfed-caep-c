@@ -3,7 +3,11 @@
 
 #pragma once
 
+#include "iya/wsfed_build.h"
+
+#if IYA_WSFED_PEP
 #include "iya/pep.hpp"
+#endif
 
 #include <cstdint>
 #include <functional>
@@ -145,16 +149,18 @@ class RelyingParty {
   std::string PassiveEndpoint() const;
   std::vector<std::string> TokenTypesOffered() const;
   int SigningCertificateCount() const;
+  const std::string &SsfClientCertificatePem() const;
+  const std::string &SsfClientKeyPem() const;
+#if IYA_WSFED_PEP
   // The embedded PEP, or null when the configuration has no pep section.
   // The party owns it and stops it.
   iya::pep::Pep *pep() const;
-  const std::string &SsfClientCertificatePem() const;
-  const std::string &SsfClientKeyPem() const;
   // 200 only for a Permit. No pep section is Unavailable (403). Never throws.
   iya::pep::Decision Decide(const LoginResult &login, const iya::pep::Access &access) const;
   // Denies an ended or untracked sign-in without asking. Otherwise Decide.
   iya::pep::Decision DecideSession(const SignalsReceiver &receiver, const std::string &local_id,
                                    const LoginResult &login, const iya::pep::Access &access) const;
+#endif
 
  private:
   struct Impl;
@@ -164,7 +170,9 @@ class RelyingParty {
 
 // The PEP subject for a validated sign-in. The id is the name claim, else
 // the NameID. nameidentifier is never the id.
+#if IYA_WSFED_PEP
 iya::pep::Subject SubjectOfLogin(const RelyingParty::LoginResult &login);
+#endif
 
 struct SignalEvent {
   std::string type;
@@ -191,9 +199,23 @@ class SignalsReceiver {
     // Add Subject at sign-in and Remove Subject when that person's last
     // sign-in ends. A refusal is recorded and never fails the sign-in.
     bool add_subjects = true;
+#if IYA_WSFED_PEP
     // Non-owning. Events and the application subject are asked only when
     // this PEP wants them (local mode, or a central Permit cache).
     iya::pep::Pep *pep = nullptr;
+#endif
+  };
+  // What the Add Subject and Remove Subject calls have done since the
+  // receiver was made. A call is never retried: refused counts 4xx answers
+  // (a 403 is expected when the person's session at the transmitter is
+  // already gone), failed counts transport errors and 5xx. SSF 1.0 section
+  // 9.1: a 2xx does not promise events.
+  struct SubjectsHealth {
+    uint64_t added = 0;
+    uint64_t removed = 0;
+    uint64_t refused = 0;
+    uint64_t failed = 0;
+    std::string last_error;
   };
   using EndFn = std::function<void(const std::vector<std::string> &ids, const SignalEvent &event)>;
   using HandlerFn = std::function<void(const SignalEvent &event)>;
@@ -211,10 +233,17 @@ class SignalsReceiver {
   void On(const std::string &event_type, HandlerFn handler);
   void Track(const std::string &local_id, const std::string &name_id, const std::string &name_id_format,
              const std::string &session_index, const std::string &subject_value, const std::string &email);
+  // As Track, with the time the session ends (Unix milliseconds; 0 is never,
+  // as the other overload). An expired session is no longer tracked. Expiry
+  // does not remove the subject at the transmitter.
+  void Track(const std::string &local_id, const std::string &name_id, const std::string &name_id_format,
+             const std::string &session_index, const std::string &subject_value, const std::string &email,
+             int64_t expires_at_ms);
   void Untrack(const std::string &local_id);
   bool IsTracked(const std::string &local_id) const;
   std::vector<std::string> SessionsByPerson(const std::string &person) const;
   std::string StreamId() const;
+  SubjectsHealth GetSubjectsHealth() const;
 
  private:
   struct Impl;

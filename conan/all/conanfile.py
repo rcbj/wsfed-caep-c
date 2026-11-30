@@ -21,10 +21,14 @@ class IyaWsfedCaepConan(ConanFile):
     options = {
         "shared": [True, False],
         "fPIC": [True, False],
+        # The embedded iya-sts PEP (iya-pep-c at the commit CMakeLists.txt pins).
+        # False builds without it; a pep section is then refused at load.
+        "pep": [True, False],
     }
     default_options = {
         "shared": False,
         "fPIC": True,
+        "pep": True,
     }
     implements = ["auto_shared_fpic"]
 
@@ -51,6 +55,7 @@ class IyaWsfedCaepConan(ConanFile):
         tc = CMakeToolchain(self)
         tc.cache_variables["IYA_WSFED_BUILD_TESTS"] = False
         tc.cache_variables["IYA_WSFED_BUILD_PROGRAMS"] = False
+        tc.cache_variables["IYA_WSFED_PEP"] = bool(self.options.pep)
         tc.generate()
         CMakeDeps(self).generate()
 
@@ -68,8 +73,10 @@ class IyaWsfedCaepConan(ConanFile):
     def package_info(self):
         self.cpp_info.set_property("cmake_file_name", "iya_wsfed")
         self.cpp_info.set_property("cmake_target_name", "iya::wsfed")
-        # libiya_pep is installed beside libiya_wsfed, which links it.
-        self.cpp_info.libs = ["iya_wsfed", "iya_pep"]
+        self.cpp_info.libs = ["iya_wsfed"]
+        if self.options.pep:
+            # libiya_pep is installed beside libiya_wsfed, which links it.
+            self.cpp_info.libs.append("iya_pep")
         if self.settings.os in ["Linux", "FreeBSD"]:
             self.cpp_info.system_libs.append("pthread")
         if not self.options.shared:

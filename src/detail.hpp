@@ -46,6 +46,24 @@ std::string join_path(const std::string &dir, const std::string &rel);
 std::string cwd_path();
 std::string clip_runes(const std::string &value, int n);
 
+struct UrlParts {
+  std::string scheme;
+  std::string host;
+  std::string port;
+  std::string path;
+  std::string query;
+};
+bool loopback_host(const std::string &host);
+UrlParts split_url(const std::string &raw);
+std::string join_url(const UrlParts &u);
+std::string on_port(const std::string &raw, int port);
+std::string move_origin(const std::string &value, const std::string &public_url);
+// The realm and reply URL the demo serves for the configured ones: a public
+// URL (--public-url or PUBLIC_URL) replaces the origin, else a port replaces
+// a loopback port.
+std::pair<std::string, std::string> endpoints_for(const std::string &realm, const std::string &reply,
+                                                  const std::string &public_url, bool given, int port);
+
 struct FullConfig {
   Resolved view;
   std::string private_key_pem;
@@ -58,12 +76,14 @@ struct FullConfig {
   std::string ssf_client_key_pem;
 };
 
+#if IYA_WSFED_PEP
 std::shared_ptr<iya::pep::Pep> open_pep(FullConfig &config, const std::string &issuer);
 iya::pep::Decision decide_login(iya::pep::Pep *pep, const RelyingParty::LoginResult &login, const iya::pep::Access &access,
                                 const SignalsReceiver *receiver, const std::string &local_id);
 bool pep_wants_events(const iya::pep::Pep &pep);
 // A status object a page can write, or null when pep is null. No secret.
 Json pep_status_object(iya::pep::Pep *pep);
+#endif
 
 FullConfig resolve_config_json(const Json &config, const std::string &base_dir);
 FullConfig read_config_file(const std::string &path, const Json *overrides);

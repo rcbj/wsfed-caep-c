@@ -4,6 +4,7 @@
 #include "iya/wsfed.hpp"
 #include "iya_wsfed.h"
 #include "c_api_internal.hpp"
+#include "detail.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -101,6 +102,79 @@ void fill_event(const iya::wsfed::SignalEvent &event, iya_wsfed_event *out, std:
   out->has_idp_session = event.subject.idp_session ? 1 : 0;
   out->idp_session = event.subject.idp_session ? event.subject.idp_session->c_str() : nullptr;
 }
+
+const char *or_empty(const char *value) { return value ? value : ""; }
+
+// A JSON object member of iya_wsfed_access, or {} for NULL or "".
+void check_object(const char *text, const char *what) {
+  if (!text || !text[0]) return;
+  iya::wsfed::Json parsed;
+  try {
+    parsed = iya::wsfed::parse_json(text);
+  } catch (const std::exception &) {
+    throw iya::wsfed::failure("config", std::string(what) + " is not JSON");
+  }
+  if (parsed.type != iya::wsfed::Json::Object) throw iya::wsfed::failure("config", std::string(what) + " must be a JSON object");
+}
+
+void check_access(const iya_wsfed_access *in) {
+  if (!in) throw iya::wsfed::failure("config", "access is required");
+  check_object(in->action_properties_json, "access.action_properties_json");
+  check_object(in->resource_properties_json, "access.resource_properties_json");
+  check_object(in->context_json, "access.context_json");
+}
+
+void fill_kind(iya_wsfed_decision *out, const char *kind, const std::string &why, bool permit) {
+  std::memset(out, 0, sizeof *out);
+  std::snprintf(out->kind, sizeof out->kind, "%s", kind);
+  std::snprintf(out->why, sizeof out->why, "%s", why.c_str());
+  out->permit = permit ? 1 : 0;
+  out->http_status = permit ? 200 : 403;
+}
+
+#if IYA_WSFED_PEP
+iya::pep::J object_or_empty(const char *text) {
+  if (!text || !text[0]) return iya::pep::J::obj();
+  return iya::pep::Parse(text);
+}
+
+iya::pep::Access access_from(const iya_wsfed_access *in) {
+  check_access(in);
+  iya::pep::Access access =
+      iya::pep::Access::Of(or_empty(in->action), or_empty(in->resource_type), or_empty(in->resource_id));
+  access.action_properties = object_or_empty(in->action_properties_json);
+  access.resource_properties = object_or_empty(in->resource_properties_json);
+  access.context = object_or_empty(in->context_json);
+  return access;
+}
+
+std::string obligations_json(const std::vector<iya::pep::Obligation> &list) {
+  iya::pep::J out = iya::pep::J::arr();
+  for (const iya::pep::Obligation &obligation : list) {
+    iya::pep::J one = iya::pep::J::obj();
+    one.set("id", iya::pep::J::str(obligation.id));
+    one.set("type", iya::pep::J::str(obligation.kind));
+    one.set("properties", obligation.properties);
+    out.a.push_back(std::move(one));
+  }
+  return iya::pep::Stringify(out);
+}
+
+void fill_decision(const iya::pep::Decision &decision, iya_wsfed_decision *out) {
+  const char *kind = decision.kind == iya::pep::DecisionKind::Permit ? "permit"
+                     : decision.kind == iya::pep::DecisionKind::Deny ? "deny"
+                                                                     : "unavailable";
+  fill_kind(out, kind, decision.why, decision.IsPermit());
+  out->obligations_json = dup_str(obligations_json(decision.obligations));
+  out->advice_json = dup_str(obligations_json(decision.advice));
+}
+#else
+void fill_no_pep(iya_wsfed_decision *out) {
+  fill_kind(out, "unavailable", "this build has no embedded PEP (build with -DIYA_WSFED_PEP=ON)", false);
+  out->obligations_json = dup_str("[]");
+  out->advice_json = dup_str("[]");
+}
+#endif
 
 }  // namespace
 
@@ -541,6 +615,176 @@ const char *iya_wsfed_receiver_stream_id(iya_wsfed_receiver *receiver) {
 }
 
 void iya_wsfed_receiver_free(iya_wsfed_receiver *receiver) { delete reinterpret_cast<ReceiverBox *>(receiver); }
+
+int iya_wsfed_has_pep(void) { return IYA_WSFED_PEP ? 1 : 0; }
+
+const char *iya_wsfed_ssf_client_certificate(const iya_wsfed_party *party) {
+  if (!party) return "";
+  return reinterpret_cast<const PartyBox *>(party)->party.SsfClientCertificatePem().c_str();
+}
+
+const char *iya_wsfed_ssf_client_key(const iya_wsfed_party *party) {
+  if (!party) return "";
+  return reinterpret_cast<const PartyBox *>(party)->party.SsfClientKeyPem().c_str();
+}
+
+int iya_wsfed_decide(const iya_wsfed_party *party, const iya_wsfed_login *login, const iya_wsfed_access *access,
+                     iya_wsfed_decision *out, iya_wsfed_error *err) {
+  try {
+    if (!party) throw iya::wsfed::failure("config", "party is null");
+    if (!out) throw iya::wsfed::failure("config", "out is required");
+#if IYA_WSFED_PEP
+    iya::pep::Access asked = access_from(access);
+    if (!login) {
+      fill_decision(iya::pep::Decision::Deny("no signed-in session"), out);
+      return 0;
+    }
+    fill_decision(reinterpret_cast<const PartyBox *>(party)->party.Decide(
+                      reinterpret_cast<const LoginBox *>(login)->login, asked),
+                  out);
+#else
+    check_access(access);
+    (void)login;
+    fill_no_pep(out);
+#endif
+    return 0;
+  } catch (const std::exception &ex) {
+    return report_std(err, ex);
+  }
+}
+
+int iya_wsfed_decide_session(const iya_wsfed_party *party, const iya_wsfed_receiver *receiver, const char *local_id,
+                             const iya_wsfed_login *login, const iya_wsfed_access *access, iya_wsfed_decision *out,
+                             iya_wsfed_error *err) {
+  try {
+    if (!party) throw iya::wsfed::failure("config", "party is null");
+    if (!receiver) throw iya::wsfed::failure("config", "receiver is null");
+    if (!out) throw iya::wsfed::failure("config", "out is required");
+#if IYA_WSFED_PEP
+    iya::pep::Access asked = access_from(access);
+    if (!login) {
+      fill_decision(iya::pep::Decision::Deny("no signed-in session"), out);
+      return 0;
+    }
+    fill_decision(reinterpret_cast<const PartyBox *>(party)->party.DecideSession(
+                      reinterpret_cast<const ReceiverBox *>(receiver)->receiver, or_empty(local_id),
+                      reinterpret_cast<const LoginBox *>(login)->login, asked),
+                  out);
+#else
+    check_access(access);
+    (void)login;
+    (void)local_id;
+    fill_no_pep(out);
+#endif
+    return 0;
+  } catch (const std::exception &ex) {
+    return report_std(err, ex);
+  }
+}
+
+void iya_wsfed_decision_free(iya_wsfed_decision *decision) {
+  if (!decision) return;
+  std::free(decision->obligations_json);
+  std::free(decision->advice_json);
+  decision->obligations_json = nullptr;
+  decision->advice_json = nullptr;
+}
+
+int iya_wsfed_pep_status(const iya_wsfed_party *party, char **json_out, iya_wsfed_error *err) {
+  try {
+    if (!party || !json_out) throw iya::wsfed::failure("config", "party and json_out are required");
+    *json_out = nullptr;
+#if IYA_WSFED_PEP
+    iya::wsfed::Json status = iya::wsfed::pep_status_object(reinterpret_cast<const PartyBox *>(party)->party.pep());
+#else
+    iya::wsfed::Json status;
+#endif
+    if (status.type != iya::wsfed::Json::Object) {
+      status.type = iya::wsfed::Json::Object;
+      status.obj.clear();
+    }
+    *json_out = dup_str(iya::wsfed::json_dump(status));
+    return 0;
+  } catch (const std::exception &ex) {
+    return report_std(err, ex);
+  }
+}
+
+void iya_wsfed_receiver_options_init(iya_wsfed_receiver_options *options) {
+  if (!options) return;
+  std::memset(options, 0, sizeof *options);
+  options->add_subjects = 1;
+}
+
+iya_wsfed_receiver *iya_wsfed_receiver_create(const iya_wsfed_receiver_options *given, iya_wsfed_end_fn on_end,
+                                              void *user, iya_wsfed_log_fn log, void *log_user, iya_wsfed_error *err) {
+  try {
+    if (!given) throw iya::wsfed::failure("config", "receiver options are required");
+    iya::wsfed::SignalsReceiver::Options options;
+    options.poll_interval_ms = given->poll_interval_ms;
+    options.tls_ca = or_empty(given->tls_ca);
+    options.tls_cert = or_empty(given->tls_cert);
+    options.tls_key = or_empty(given->tls_key);
+    options.description = or_empty(given->description);
+    options.add_subjects = given->add_subjects != 0;
+#if IYA_WSFED_PEP
+    if (given->pep_of) options.pep = reinterpret_cast<const PartyBox *>(given->pep_of)->party.pep();
+#endif
+    if (log) {
+      options.log = [log, log_user](const std::string &level, const std::string &message) {
+        log(level.c_str(), message.c_str(), log_user);
+      };
+    }
+    auto end = [on_end, user](const std::vector<std::string> &ids, const iya::wsfed::SignalEvent &event) {
+      (void)ids;
+      iya_wsfed_event view;
+      std::vector<const char *> sessions;
+      fill_event(event, &view, sessions);
+      char message[1024];
+      message[0] = '\0';
+      if (on_end && on_end(&view, user, message, sizeof message) != 0) {
+        throw std::runtime_error(message[0] ? message : "onEndSessions failed");
+      }
+    };
+    auto *box = new ReceiverBox(or_empty(given->transmitter), end, options);
+    return reinterpret_cast<iya_wsfed_receiver *>(box);
+  } catch (const std::exception &ex) {
+    report_std(err, ex);
+    return nullptr;
+  }
+}
+
+void iya_wsfed_receiver_track_until(iya_wsfed_receiver *receiver, const char *local_id, const char *name_id,
+                                    const char *name_id_format, const char *session_index, const char *subject_value,
+                                    const char *email, long long expires_at_ms) {
+  if (!receiver) return;
+  reinterpret_cast<ReceiverBox *>(receiver)->receiver.Track(or_empty(local_id), or_empty(name_id),
+                                                            or_empty(name_id_format), or_empty(session_index),
+                                                            or_empty(subject_value), or_empty(email),
+                                                            static_cast<int64_t>(expires_at_ms));
+}
+
+void iya_wsfed_receiver_untrack(iya_wsfed_receiver *receiver, const char *local_id) {
+  if (receiver) reinterpret_cast<ReceiverBox *>(receiver)->receiver.Untrack(or_empty(local_id));
+}
+
+int iya_wsfed_receiver_is_tracked(const iya_wsfed_receiver *receiver, const char *local_id) {
+  if (!receiver) return 0;
+  return reinterpret_cast<const ReceiverBox *>(receiver)->receiver.IsTracked(or_empty(local_id)) ? 1 : 0;
+}
+
+int iya_wsfed_receiver_subjects_health(const iya_wsfed_receiver *receiver, iya_wsfed_subjects_health *out) {
+  if (!out) return 1;
+  std::memset(out, 0, sizeof *out);
+  if (!receiver) return 1;
+  auto health = reinterpret_cast<const ReceiverBox *>(receiver)->receiver.GetSubjectsHealth();
+  out->added = health.added;
+  out->removed = health.removed;
+  out->refused = health.refused;
+  out->failed = health.failed;
+  std::snprintf(out->last_error, sizeof out->last_error, "%s", health.last_error.c_str());
+  return 0;
+}
 
 iya_http_server *iya_http_serve(iya_http_handler_fn handler, void *user, int *port) {
   try {

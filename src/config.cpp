@@ -129,6 +129,11 @@ FullConfig resolve_config_json(const Json &config, const std::string &base_in) {
   if (id && id->type == Json::String && !id->text.empty()) out.view.idp_entity_id = id->text;
   const Json *pep = config.get("pep");
   if (config.has("pep") && pep && pep->type != Json::Null) {
+#if !IYA_WSFED_PEP
+    // Refused rather than ignored: a build without the PEP would otherwise
+    // run with every decision the section asked for silently missing.
+    fail("config", "pep is configured, and this build has no embedded PEP (build with -DIYA_WSFED_PEP=ON)");
+#endif
     if (pep->type != Json::Object) fail("config", "pep must be an object");
     out.has_pep = true;
     out.pep_section = *pep;
@@ -148,19 +153,28 @@ FullConfig resolve_config_json(const Json &config, const std::string &base_in) {
   }
   const Json *ssf = config.get("ssf");
   if (ssf && ssf->type == Json::Object) {
-    const Json *client_cert = ssf->get("clientCertificate");
-    const Json *client_key = ssf->get("clientKey");
-    bool cert_present = ssf->has("clientCertificate") && client_cert && client_cert->type != Json::Null;
-    bool key_present = ssf->has("clientKey") && client_key && client_key->type != Json::Null;
-    if (cert_present != key_present) {
+    // A blank string is absent, as null is. Anything else that is not a
+    // string is refused.
+    auto text = [&](const char *name) -> std::string {
+      const Json *value = ssf->get(name);
+      if (!ssf->has(name) || !value || value->type == Json::Null) return "";
+      if (value->type != Json::String) fail("config", std::string("ssf.") + name + " must be a PEM or a file path");
+      return trim_copy(value->text);
+    };
+    std::string client_cert = text("clientCertificate");
+    std::string client_key = text("clientKey");
+    if (client_cert.empty() != client_key.empty()) {
       fail("config", "ssf.clientCertificate and ssf.clientKey go together: give both or neither");
     }
-    if (cert_present) {
-      if (client_cert->type != Json::String || client_key->type != Json::String) {
-        fail("config", "ssf.clientCertificate and ssf.clientKey go together: give both or neither");
+    if (!client_cert.empty()) {
+      std::string cert_pem = material(client_cert, base_dir, "ssf.clientCertificate");
+      std::string key_pem = material(client_key, base_dir, "ssf.clientKey");
+      std::string problem = client_identity_problem(cert_pem, key_pem);
+      if (!problem.empty()) {
+        fail("config", "ssf.clientCertificate and ssf.clientKey are not a TLS client identity: " + problem);
       }
-      out.ssf_client_cert_pem = material(client_cert->text, base_dir, "ssf.clientCertificate");
-      out.ssf_client_key_pem = material(client_key->text, base_dir, "ssf.clientKey");
+      out.ssf_client_cert_pem = cert_pem;
+      out.ssf_client_key_pem = key_pem;
     }
   }
   return out;
