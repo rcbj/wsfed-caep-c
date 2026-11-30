@@ -60,11 +60,10 @@ struct KeyBox {
   iya::wsfed::KeyPairPem pair;
 };
 
+// Holds nothing per call: the handle is shared by request threads, so every
+// getter returns its own copy, never scratch kept here.
 struct ReceiverBox {
   iya::wsfed::SignalsReceiver receiver;
-  std::vector<std::string> people;
-  std::string person;
-  std::string stream_id;
   ReceiverBox(std::string transmitter, iya::wsfed::SignalsReceiver::EndFn on_end, iya::wsfed::SignalsReceiver::Options options)
       : receiver(std::move(transmitter), std::move(on_end), std::move(options)) {}
 };
@@ -590,28 +589,30 @@ void iya_wsfed_receiver_track(iya_wsfed_receiver *receiver, const char *local_id
 int iya_wsfed_receiver_person_count(iya_wsfed_receiver *receiver, const char *person) {
   if (!receiver) return 0;
   auto *box = reinterpret_cast<ReceiverBox *>(receiver);
-  box->person = person ? person : "";
-  box->people = box->receiver.SessionsByPerson(box->person);
-  return static_cast<int>(box->people.size());
+  return static_cast<int>(box->receiver.SessionsByPerson(person ? person : "").size());
 }
 
-const char *iya_wsfed_receiver_person_id(iya_wsfed_receiver *receiver, const char *person, int index) {
-  if (!receiver) return "";
-  auto *box = reinterpret_cast<ReceiverBox *>(receiver);
-  std::string wanted = person ? person : "";
-  if (box->person != wanted) {
-    box->person = wanted;
-    box->people = box->receiver.SessionsByPerson(wanted);
+char *iya_wsfed_receiver_person_id(iya_wsfed_receiver *receiver, const char *person, int index) {
+  if (!receiver || index < 0) return nullptr;
+  try {
+    auto *box = reinterpret_cast<ReceiverBox *>(receiver);
+    // A fresh look each call: always one of this person's sessions, never a
+    // value another thread's call left behind.
+    std::vector<std::string> people = box->receiver.SessionsByPerson(person ? person : "");
+    if (index >= static_cast<int>(people.size())) return nullptr;
+    return dup_str(people[static_cast<size_t>(index)]);
+  } catch (const std::exception &) {
+    return nullptr;
   }
-  if (index < 0 || index >= static_cast<int>(box->people.size())) return "";
-  return box->people[static_cast<size_t>(index)].c_str();
 }
 
-const char *iya_wsfed_receiver_stream_id(iya_wsfed_receiver *receiver) {
-  if (!receiver) return "";
-  auto *box = reinterpret_cast<ReceiverBox *>(receiver);
-  box->stream_id = box->receiver.StreamId();
-  return box->stream_id.c_str();
+char *iya_wsfed_receiver_stream_id(iya_wsfed_receiver *receiver) {
+  if (!receiver) return dup_str("");
+  try {
+    return dup_str(reinterpret_cast<ReceiverBox *>(receiver)->receiver.StreamId());
+  } catch (const std::exception &) {
+    return nullptr;
+  }
 }
 
 void iya_wsfed_receiver_free(iya_wsfed_receiver *receiver) { delete reinterpret_cast<ReceiverBox *>(receiver); }

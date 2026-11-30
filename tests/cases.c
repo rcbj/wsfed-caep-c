@@ -535,7 +535,9 @@ void TestPollStreamEndsTheNamedSessions(void) {
   iya_wsfed_receiver_on(receiver, "*", remember_seen, &seen);
   must_start(receiver);
   iya_wsfed_receiver_stop(receiver);
-  if (stub->created != 1 || strcmp(iya_wsfed_receiver_stream_id(receiver), "s1") != 0) dief("stream %d %s", stub->created, iya_wsfed_receiver_stream_id(receiver));
+  char *stream_id = iya_wsfed_receiver_stream_id(receiver);
+  if (stub->created != 1 || !stream_id || strcmp(stream_id, "s1") != 0) dief("stream %d %s", stub->created, stream_id ? stream_id : "");
+  iya_wsfed_string_free(stream_id);
   track_login(receiver, "L-a1", "alice", "IDP-A1");
   track_login(receiver, "L-a2", "alice", "IDP-A2");
   track_login(receiver, "L-b1", "bob", "IDP-B1");
@@ -566,7 +568,9 @@ void TestPollStreamEndsTheNamedSessions(void) {
   iya_wsfed_receiver *again = must_receiver(stub->base, end_ok, NULL, NULL, NULL);
   must_start(again);
   iya_wsfed_receiver_stop(again);
-  if (stub->created != 1 || strcmp(iya_wsfed_receiver_stream_id(again), "s1") != 0) dief("reattach %d %s", stub->created, iya_wsfed_receiver_stream_id(again));
+  char *again_id = iya_wsfed_receiver_stream_id(again);
+  if (stub->created != 1 || !again_id || strcmp(again_id, "s1") != 0) dief("reattach %d %s", stub->created, again_id ? again_id : "");
+  iya_wsfed_string_free(again_id);
   iya_wsfed_receiver_free(again);
   iya_wsfed_receiver_free(receiver);
   free(alice_session);
@@ -599,8 +603,10 @@ void TestForgedSetsAreReported(void) {
   char *foreign = stub_put(stub, ev("session_revoked"), subject, NULL, NULL, NULL, "https://evil.example");
   must_poll(receiver);
   int people = iya_wsfed_receiver_person_count(receiver, "urn:uuid:carol");
-  const char *only = iya_wsfed_receiver_person_id(receiver, "urn:uuid:carol", 0);
+  char *only = iya_wsfed_receiver_person_id(receiver, "urn:uuid:carol", 0);
   if (ended.n != 0 || people != 1 || !only || strcmp(only, "L-c1") != 0) die("session stayed");
+  if (iya_wsfed_receiver_person_id(receiver, "urn:uuid:carol", 1) != NULL) die("past the end is NULL");
+  iya_wsfed_string_free(only);
   must_poll(receiver);
   if (!stub_has(stub, 1, forged) || !stub_has(stub, 1, mis) || !stub_has(stub, 1, foreign)) die("setErrs");
   iya_wsfed_receiver_free(receiver);

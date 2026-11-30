@@ -198,7 +198,10 @@ void test_subject() {
 
   auto one = login_named("alice");
   add_attr(one, kMethod, {"pwd"}, "");
-  const iya::pep::J *single = prop(iya::wsfed::SubjectOfLogin(one), "amr");
+  // Kept in a local: prop points into the subject, and a temporary subject
+  // would be gone before the pointer is read.
+  iya::pep::Subject one_subject = iya::wsfed::SubjectOfLogin(one);
+  const iya::pep::J *single = prop(one_subject, "amr");
   expect(single && single->type == iya::pep::JType::Array && single->a.size() == 1, "a single method is still an array");
 }
 

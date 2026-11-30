@@ -4,6 +4,7 @@
 #include "detail.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -135,6 +136,62 @@ struct Session {
   // session is not tracked: IsTracked answers false and the lookups drop it.
   int64_t expires_at_ms = 0;
   bool expired(int64_t now) const { return expires_at_ms > 0 && expires_at_ms <= now; }
+  // The Add/Remove Subject a session stands for: the person, else the email,
+  // else none. Track and Untrack of one subject are serialized on this key.
+  std::string subject_key() const {
+    if (!person.empty()) return "p:" + person;
+    if (!email.empty()) return "e:" + lower_copy(email);
+    return "";
+  }
+};
+
+// One lock per subject key. Track and Untrack hold the subject's lock across
+// the index change and the Add or Remove Subject call that change implies, so
+// for one subject the calls reach the transmitter in the order the index
+// changed. Without it, the last session's Untrack could decide "remove", a
+// concurrent Track of a new session for the same person could add and call
+// Add Subject, and the late Remove Subject would leave a tracked person
+// unsubscribed. Different subjects never wait on each other.
+class SubjectLocks {
+  struct Entry {
+    std::mutex mu;
+    int users = 0;
+  };
+
+ public:
+  class Held {
+   public:
+    Held(SubjectLocks &owner, std::string key) : owner_(owner), key_(std::move(key)) {
+      if (key_.empty()) return;
+      std::shared_ptr<Entry> entry;
+      {
+        std::lock_guard<std::mutex> lock(owner_.mu_);
+        auto &slot = owner_.entries_[key_];
+        if (!slot) slot = std::make_shared<Entry>();
+        slot->users++;
+        entry = slot;
+      }
+      entry->mu.lock();
+      entry_ = std::move(entry);
+    }
+    ~Held() {
+      if (!entry_) return;
+      entry_->mu.unlock();
+      std::lock_guard<std::mutex> lock(owner_.mu_);
+      if (--entry_->users == 0) owner_.entries_.erase(key_);
+    }
+    Held(const Held &) = delete;
+    Held &operator=(const Held &) = delete;
+
+   private:
+    SubjectLocks &owner_;
+    std::string key_;
+    std::shared_ptr<Entry> entry_;
+  };
+
+ private:
+  std::mutex mu_;
+  std::map<std::string, std::shared_ptr<Entry>> entries_;
 };
 
 class SessionIndex {
@@ -185,10 +242,17 @@ class SessionIndex {
     auto found = sessions_.find(id);
     return found != sessions_.end() && !found->second.expired(now_ms());
   }
-  std::optional<Session> take(const std::string &id) {
+  std::optional<Session> get(const std::string &id) {
     std::lock_guard<std::mutex> lock(mu_);
     auto found = sessions_.find(id);
     if (found == sessions_.end()) return std::nullopt;
+    return found->second;
+  }
+  // Removes and returns id's session only while its subject key is still key.
+  std::optional<Session> take_if(const std::string &id, const std::string &key) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto found = sessions_.find(id);
+    if (found == sessions_.end() || found->second.subject_key() != key) return std::nullopt;
     Session session = std::move(found->second);
     sessions_.erase(found);
     return session;
@@ -399,6 +463,7 @@ struct SignalsReceiver::Impl {
   std::vector<std::string> events_requested;
   std::vector<std::string> end_on;
   SessionIndex index;
+  SubjectLocks subject_locks;
   std::string subject_attribute;
   std::string description;
   int poll_interval_ms = 5000;
@@ -425,11 +490,17 @@ struct SignalsReceiver::Impl {
   std::map<std::string, std::vector<HandlerFn>> handlers;
   std::shared_ptr<Flight> inflight;
   std::mutex poll_mu;
+  // Start and Stop, one at a time. Holds the poll thread.
+  std::mutex life_mu;
   std::thread thread;
+  // The poll thread's id while its loop runs, so Stop (and Start) can tell
+  // a call from a handler on that thread, which cannot join itself.
+  std::atomic<std::thread::id> poll_thread{};
   std::mutex stop_mu;
   std::condition_variable stop_cv;
   bool stop = false;
-  bool thread_done = true;
+  // Each Start's loop runs only while this is still its generation.
+  uint64_t generation = 0;
 
   void note(const std::string &level, const std::string &message) {
     if (log) log(level, message);
@@ -521,13 +592,28 @@ struct SignalsReceiver::Impl {
     send_subject(add, subject);
   }
 
+  void track(Session session) {
+    if (!session.email.empty()) session.email = lower_copy(session.email);
+    SubjectLocks::Held held(subject_locks, session.subject_key());
+    index.add(session);
+    subject_call(true, session);
+  }
+
   void forget(const std::string &local_id) {
-    auto taken = index.take(local_id);
-    if (!taken) return;
-    std::vector<std::string> others;
-    if (!taken->person.empty()) others = index.by_person(taken->person);
-    else if (!taken->email.empty()) others = index.by_email(taken->email);
-    if (others.empty()) subject_call(false, *taken);
+    for (int attempt = 0; attempt < 8; attempt++) {
+      auto seen = index.get(local_id);
+      if (!seen) return;
+      std::string key = seen->subject_key();
+      SubjectLocks::Held held(subject_locks, key);
+      // Re-tracked under another subject since the look: look again.
+      auto taken = index.take_if(local_id, key);
+      if (!taken) continue;
+      std::vector<std::string> others;
+      if (!taken->person.empty()) others = index.by_person(taken->person);
+      else if (!taken->email.empty()) others = index.by_email(taken->email);
+      if (others.empty()) subject_call(false, *taken);
+      return;
+    }
   }
 
   void add_application_subject() {
@@ -887,12 +973,18 @@ struct SignalsReceiver::Impl {
     for (const auto &kv : kept) errs[kv.first] = kv.second;
   }
 
-  void loop() {
-    while (true) {
-      {
-        std::lock_guard<std::mutex> lock(mu);
-        if (!running) break;
-      }
+  bool alive(uint64_t gen) {
+    {
+      std::lock_guard<std::mutex> lock(stop_mu);
+      if (stop || generation != gen) return false;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    return running;
+  }
+
+  void loop(uint64_t gen) {
+    poll_thread.store(std::this_thread::get_id());
+    while (alive(gen)) {
       int delay = poll_interval_ms;
       try {
         bool more = poll_shared();
@@ -903,17 +995,13 @@ struct SignalsReceiver::Impl {
         if (delay > 60000) delay = 60000;
       }
       std::unique_lock<std::mutex> lock(stop_mu);
-      if (stop_cv.wait_for(lock, std::chrono::milliseconds(delay), [&] { return stop || !running_relaxed(); })) break;
+      if (stop_cv.wait_for(lock, std::chrono::milliseconds(delay), [&] { return stop || generation != gen; })) break;
     }
-    std::lock_guard<std::mutex> lock(stop_mu);
-    thread_done = true;
-    stop_cv.notify_all();
+    std::thread::id me = std::this_thread::get_id();
+    poll_thread.compare_exchange_strong(me, std::thread::id());
   }
 
-  bool running_relaxed() {
-    std::lock_guard<std::mutex> lock(mu);
-    return running;
-  }
+  bool on_poll_thread() const { return poll_thread.load() == std::this_thread::get_id(); }
 
   bool poll_shared() {
     std::shared_ptr<Flight> mine;
@@ -962,7 +1050,7 @@ struct SignalsReceiver::Impl {
   }
 };
 
-SignalsReceiver::SignalsReceiver(std::string transmitter, EndFn on_end, Options options) : impl_(std::make_unique<Impl>()) {
+SignalsReceiver::SignalsReceiver(std::string transmitter, EndFn on_end, Options options) : impl_(std::make_shared<Impl>()) {
   if (!on_end) fail("config", "onEndSessions is required");
   if (transmitter.compare(0, 7, "http://") != 0 && transmitter.compare(0, 8, "https://") != 0) {
     fail("config", "transmitter must be an http(s) URL");
@@ -1009,22 +1097,34 @@ SignalsReceiver::SignalsReceiver(std::string transmitter, EndFn on_end, Options 
 
 SignalsReceiver::~SignalsReceiver() { Stop(); }
 SignalsReceiver::SignalsReceiver(SignalsReceiver &&) noexcept = default;
-SignalsReceiver &SignalsReceiver::operator=(SignalsReceiver &&) noexcept = default;
+SignalsReceiver &SignalsReceiver::operator=(SignalsReceiver &&other) noexcept {
+  if (this != &other) {
+    // The receiver being replaced stops first: its thread never outlives it.
+    Stop();
+    impl_ = std::move(other.impl_);
+  }
+  return *this;
+}
 
 void SignalsReceiver::Start() {
+  // The poll thread shares Impl with this object, never this object itself.
+  std::shared_ptr<Impl> impl = impl_;
+  if (!impl) fail("config", "the receiver was moved from");
+  if (impl->on_poll_thread()) fail("config", "Start cannot be called from a handler on the poll thread");
+  std::lock_guard<std::mutex> life(impl->life_mu);
   {
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    if (impl_->running) return;
+    std::lock_guard<std::mutex> lock(impl->mu);
+    if (impl->running) return;
   }
-  Json config = impl_->discover();
+  Json config = impl->discover();
   {
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    impl_->config = config;
+    std::lock_guard<std::mutex> lock(impl->mu);
+    impl->config = config;
   }
-  impl_->jwks(true);
-  Json stream = impl_->ensure_stream();
+  impl->jwks(true);
+  Json stream = impl->ensure_stream();
 #if IYA_WSFED_PEP
-  if (impl_->pep) {
+  if (impl->pep) {
     const char *event = iya::pep::kPoliciesChangedEvent;
     auto carries = [&](const char *name) -> std::optional<bool> {
       const Json *list = stream.get(name);
@@ -1042,68 +1142,76 @@ void SignalsReceiver::Start() {
       if (requested_carries) carried = *requested_carries;
     }
     iya::pep::EventStream state = carried ? iya::pep::EventStream::Requested : iya::pep::EventStream::Excluded;
-    impl_->pep_stream = state;
-    impl_->report_stream(state);
+    impl->pep_stream = state;
+    impl->report_stream(state);
   }
 #endif
   const Json *delivery = stream.get("delivery");
   if (!delivery || string_of(delivery->get("endpoint_url")).empty()) fail("ssf", "the stream has no poll endpoint_url");
   {
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    if (impl_->running) {
-      impl_->stream = stream;
+    std::lock_guard<std::mutex> lock(impl->mu);
+    if (impl->running) {
+      impl->stream = stream;
       return;
     }
-    impl_->stream = stream;
-    impl_->running = true;
+    impl->stream = stream;
+    impl->running = true;
   }
+  uint64_t gen = 0;
   {
-    std::lock_guard<std::mutex> stop_lock(impl_->stop_mu);
-    impl_->stop = false;
-    impl_->thread_done = false;
+    std::lock_guard<std::mutex> stop_lock(impl->stop_mu);
+    impl->stop = false;
+    gen = ++impl->generation;
   }
   const Json *delivered = stream.get("events_delivered");
   int count = delivered && delivered->type == Json::Array ? static_cast<int>(delivered->arr.size()) : 0;
-  impl_->note("info", "ssf: polling stream " + string_of(stream.get("stream_id")) + " at " + string_of(delivery->get("endpoint_url")) +
+  impl->note("info", "ssf: polling stream " + string_of(stream.get("stream_id")) + " at " + string_of(delivery->get("endpoint_url")) +
                           ", delivering " + itoa_i(count) + " event type(s)");
-  impl_->add_application_subject();
-  impl_->thread = std::thread([this] { impl_->loop(); });
+  impl->add_application_subject();
+  // A thread that stopped itself from a handler was detached and ends on
+  // its own; one that is still joinable is joined before it is replaced.
+  if (impl->thread.joinable()) impl->thread.join();
+  // The thread owns a reference to Impl, never to this object: a receiver
+  // moved or destroyed while the thread runs leaves it nothing dangling.
+  impl->thread = std::thread([impl, gen] { impl->loop(gen); });
 }
 
 void SignalsReceiver::Stop() {
-  if (!impl_) return;
+  std::shared_ptr<Impl> impl = impl_;
+  if (!impl) return;
   {
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    impl_->running = false;
+    std::lock_guard<std::mutex> lock(impl->mu);
+    impl->running = false;
 #if IYA_WSFED_PEP
-    if (impl_->pep) impl_->report_stream(iya::pep::EventStream::Down);
+    if (impl->pep) impl->report_stream(iya::pep::EventStream::Down);
 #endif
   }
   {
-    std::lock_guard<std::mutex> lock(impl_->stop_mu);
-    impl_->stop = true;
+    std::lock_guard<std::mutex> lock(impl->stop_mu);
+    impl->stop = true;
   }
-  impl_->stop_cv.notify_all();
-  if (impl_->thread.joinable()) {
-    auto start = std::chrono::steady_clock::now();
-    while (impl_->thread.joinable()) {
-      {
-        std::lock_guard<std::mutex> lock(impl_->stop_mu);
-        if (impl_->thread_done) break;
-      }
-      if (std::chrono::steady_clock::now() - start > std::chrono::seconds(20)) break;
-      impl_->stop_cv.notify_all();
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    if (impl_->thread.joinable()) {
-      std::lock_guard<std::mutex> lock(impl_->stop_mu);
-      if (impl_->thread_done) impl_->thread.join();
-      else impl_->thread.detach();
-    }
+  impl->stop_cv.notify_all();
+  if (impl->on_poll_thread()) {
+    // From a handler or onEndSessions on the poll thread, which cannot join
+    // itself. The loop ends when that callback returns, and the thread's own
+    // reference keeps Impl alive until it does. When another thread is in
+    // Start or Stop it joins this one; otherwise nobody will, so detach.
+    std::unique_lock<std::mutex> life(impl->life_mu, std::try_to_lock);
+    if (life.owns_lock() && impl->thread.joinable()) impl->thread.detach();
+    return;
   }
+  // Always joined: once Stop returns, no handler or onEndSessions runs on
+  // the poll thread. A poll in flight ends within the HTTP timeout; a handler
+  // that blocks holds Stop for as long as it blocks.
+  std::lock_guard<std::mutex> life(impl->life_mu);
+  if (impl->thread.joinable()) impl->thread.join();
 }
 
-bool SignalsReceiver::PollOnce() { return impl_->poll_shared(); }
+bool SignalsReceiver::PollOnce() {
+  std::shared_ptr<Impl> impl = impl_;
+  if (!impl) fail("config", "the receiver was moved from");
+  return impl->poll_shared();
+}
 
 void SignalsReceiver::On(const std::string &event_type, HandlerFn handler) {
   std::lock_guard<std::mutex> lock(impl_->mu);
@@ -1118,6 +1226,7 @@ void SignalsReceiver::Track(const std::string &local_id, const std::string &name
 void SignalsReceiver::Track(const std::string &local_id, const std::string &name_id, const std::string &name_id_format,
                             const std::string &session_index, const std::string &subject_value, const std::string &email,
                             int64_t expires_at_ms) {
+  if (!impl_) return;
   Session session;
   session.expires_at_ms = expires_at_ms > 0 ? expires_at_ms : 0;
   session.local_id = local_id;
@@ -1126,8 +1235,7 @@ void SignalsReceiver::Track(const std::string &local_id, const std::string &name
   if (session.email.empty() && name_id_format == "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress") session.email = name_id;
   session.idp_session = session_index;
   (void)impl_->subject_attribute;
-  impl_->index.add(session);
-  impl_->subject_call(true, session);
+  impl_->track(std::move(session));
 }
 
 void SignalsReceiver::Untrack(const std::string &local_id) {

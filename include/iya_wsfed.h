@@ -158,9 +158,15 @@ void iya_wsfed_receiver_on(iya_wsfed_receiver *receiver, const char *event_type,
 void iya_wsfed_receiver_track(iya_wsfed_receiver *receiver, const char *local_id, const char *name_id,
                               const char *name_id_format, const char *session_index, const char *subject_value,
                               const char *email);
+/* A receiver is shared by request threads: every call below may be made from
+   any thread at once. person_id and stream_id return a copy the caller frees
+   with iya_wsfed_string_free; nothing returned points into the receiver.
+   person_count and person_id each look at the sessions afresh, so a session
+   tracked or untracked between the two calls can make person_id NULL (index
+   past the end) but never another person's session. */
 int iya_wsfed_receiver_person_count(iya_wsfed_receiver *receiver, const char *person);
-const char *iya_wsfed_receiver_person_id(iya_wsfed_receiver *receiver, const char *person, int index);
-const char *iya_wsfed_receiver_stream_id(iya_wsfed_receiver *receiver);
+char *iya_wsfed_receiver_person_id(iya_wsfed_receiver *receiver, const char *person, int index);
+char *iya_wsfed_receiver_stream_id(iya_wsfed_receiver *receiver);
 void iya_wsfed_receiver_free(iya_wsfed_receiver *receiver);
 
 /* As iya_wsfed_receiver_track, with the time the session ends in Unix

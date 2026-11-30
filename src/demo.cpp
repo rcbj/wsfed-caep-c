@@ -16,6 +16,7 @@
 #include <exception>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <tuple>
 
@@ -25,6 +26,10 @@ namespace {
 const char *kStyles =
     "body { font-family: sans-serif; margin: 2rem; } a.button, button { padding: 0.4rem 0.8rem; }"
     " nav a { margin-right: 1rem; } header { margin-bottom: 1rem; }";
+// Requests served at once; more wait for a slot. Each connection has the
+// library's receive and send timeouts, so a slow client holds a slot for at
+// most that long.
+constexpr int kMaxConcurrentRequests = 32;
 const char *kGifB64 = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 
 std::string gif_bytes() {
@@ -73,6 +78,11 @@ std::map<std::string, std::string> cookie_jar(const std::string &header) {
 }
 
 std::string html_escape(const std::string &value);
+
+std::string lower_ascii(std::string value) {
+  for (char &c : value) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return value;
+}
 
 bool same_name(const std::string &left, const std::string &right) {
   if (left.size() != right.size()) return false;
@@ -236,17 +246,40 @@ struct DemoApp::Impl {
     // iya-sts main sets the WS-Federation assertion's SessionIndex to the
     // assertion id. The CAEP session-revoked subject names the sign-on session
     // instead, so the index finds nobody and the end callback is not asked to
-    // drop this login. This demo has that one session: end it here and untrack it.
+    // drop this login. End here the sessions of the person (or email) the
+    // event names, and only those: another user's session is never ended by
+    // an event about someone else. An event naming neither ends nothing.
     if (event.type != "https://schemas.openid.net/secevent/caep/event-type/session-revoked" || !event.sessions.empty()) return;
+    if (!event.subject.person && !event.subject.email) return;
+    std::string email = event.subject.email ? lower_ascii(*event.subject.email) : "";
     std::vector<std::string> ids;
     {
       std::lock_guard<std::mutex> lock(sessions_mu);
-      for (const auto &kv : sessions) ids.push_back(kv.first);
-      sessions.clear();
+      for (auto it = sessions.begin(); it != sessions.end();) {
+        if (is_about(it->second, event.subject.person, email)) {
+          ids.push_back(it->first);
+          it = sessions.erase(it);
+        } else {
+          ++it;
+        }
+      }
     }
     if (receiver) {
       for (const auto &id : ids) receiver->Untrack(id);
     }
+  }
+
+  // Whether a sign-in is the person the event names (the subject attribute
+  // the receiver tracks it by) or carries the event's email.
+  static bool is_about(const RelyingParty::LoginResult &who, const std::optional<std::string> &person,
+                       const std::string &email) {
+    if (person && !person->empty() && attr_first(who, kDefaultSubjectAttribute) == *person) return true;
+    if (email.empty()) return false;
+    for (const char *name : kMailNames) {
+      std::string mine = attr_first(who, name);
+      if (!mine.empty() && lower_ascii(mine) == email) return true;
+    }
+    return false;
   }
 
   // GET /live-status: signedIn, subject, receiver and the accepted events. Never tokens or assertions.
@@ -579,7 +612,7 @@ void DemoApp::Listen(int port) {
         response.body = std::move(handled.body);
         return response;
       },
-      &bound);
+      &bound, kMaxConcurrentRequests);
   impl_->bound_port = bound;
 }
 
@@ -645,7 +678,10 @@ int DemoMain(int argc, char **argv) {
     return 1;
   }
   std::string path = config_path_of(argc, argv);
+  // Built once, by the first request that needs it, under a lock: requests
+  // are served concurrently.
   struct Holder {
+    std::mutex mu;
     std::unique_ptr<DemoApp> app;
     std::string error;
     bool tried = false;
@@ -664,76 +700,83 @@ int DemoMain(int argc, char **argv) {
             response.body = "ok";
             return response;
           }
-          if (!holder.tried) {
-            holder.tried = true;
-            try {
-              std::string raw_text = read_file(path);
-              if (raw_text.empty() && !file_exists(path)) throw std::runtime_error(path + " cannot be read");
-              Json raw = parse_json(raw_text);
-              std::string realm = string_of(raw.get("realm"));
-              std::string reply = string_of(raw.get("replyUrl"));
-              std::tie(realm, reply) = endpoints_for(realm, reply, public_url, given, port);
-              Json overrides;
-              overrides.type = Json::Object;
-              if (!realm.empty()) overrides.obj.emplace_back("realm", obj_string(realm));
-              if (!reply.empty()) overrides.obj.emplace_back("replyUrl", obj_string(reply));
-              RelyingParty party = RelyingParty::FromFile(path, json_dump(overrides));
-              bool signals_off = raw.get("signals") && raw.get("signals")->type == Json::Bool && !raw.get("signals")->b;
-              const Json *ssf = raw.get("ssf");
-              std::string transmitter = ssf ? string_of(ssf->get("transmitter")) : "";
-              bool add_subjects = true;
-              if (ssf && ssf->has("addSubjects") && ssf->get("addSubjects") && ssf->get("addSubjects")->type != Json::Null) {
-                if (ssf->get("addSubjects")->type != Json::Bool) {
-                  throw std::runtime_error("ssf.addSubjects must be true or false");
+          DemoApp *app_now = nullptr;
+          std::string error_now;
+          {
+            std::lock_guard<std::mutex> init_lock(holder.mu);
+            if (!holder.tried) {
+              holder.tried = true;
+              try {
+                std::string raw_text = read_file(path);
+                if (raw_text.empty() && !file_exists(path)) throw std::runtime_error(path + " cannot be read");
+                Json raw = parse_json(raw_text);
+                std::string realm = string_of(raw.get("realm"));
+                std::string reply = string_of(raw.get("replyUrl"));
+                std::tie(realm, reply) = endpoints_for(realm, reply, public_url, given, port);
+                Json overrides;
+                overrides.type = Json::Object;
+                if (!realm.empty()) overrides.obj.emplace_back("realm", obj_string(realm));
+                if (!reply.empty()) overrides.obj.emplace_back("replyUrl", obj_string(reply));
+                RelyingParty party = RelyingParty::FromFile(path, json_dump(overrides));
+                bool signals_off = raw.get("signals") && raw.get("signals")->type == Json::Bool && !raw.get("signals")->b;
+                const Json *ssf = raw.get("ssf");
+                std::string transmitter = ssf ? string_of(ssf->get("transmitter")) : "";
+                bool add_subjects = true;
+                if (ssf && ssf->has("addSubjects") && ssf->get("addSubjects") && ssf->get("addSubjects")->type != Json::Null) {
+                  if (ssf->get("addSubjects")->type != Json::Bool) {
+                    throw std::runtime_error("ssf.addSubjects must be true or false");
+                  }
+                  add_subjects = ssf->get("addSubjects")->b;
                 }
-                add_subjects = ssf->get("addSubjects")->b;
-              }
-              std::string base = abs_path(path);
-              auto slash = base.find_last_of('/');
-              base = slash == std::string::npos ? cwd_path() : base.substr(0, slash);
-              std::string cert = party.SsfClientCertificatePem();
-              std::string key = party.SsfClientKeyPem();
-              if (cert.empty() || key.empty()) {
-                key = material_of(string_of(raw.get("privateKey")), base);
-                cert = material_of(string_of(raw.get("certificate")), base);
-              }
-              std::string ca = raw.get("idpCa") ? material_of(string_of(raw.get("idpCa")), base) : "";
-#if IYA_WSFED_PEP
-              DemoPep *pep = party.pep();
-#else
-              DemoPep *pep = nullptr;
-#endif
-              auto app = std::make_unique<DemoApp>(std::move(party));
-              if (!signals_off && !transmitter.empty() && !key.empty() && !cert.empty()) {
-                int interval = 5000;
-                if (ssf && ssf->get("pollIntervalMs") && ssf->get("pollIntervalMs")->type == Json::Number) {
-                  double n = 0;
-                  if (json_as_float(*ssf->get("pollIntervalMs"), n) && n > 0) interval = static_cast<int>(n);
+                std::string base = abs_path(path);
+                auto slash = base.find_last_of('/');
+                base = slash == std::string::npos ? cwd_path() : base.substr(0, slash);
+                std::string cert = party.SsfClientCertificatePem();
+                std::string key = party.SsfClientKeyPem();
+                if (cert.empty() || key.empty()) {
+                  key = material_of(string_of(raw.get("privateKey")), base);
+                  cert = material_of(string_of(raw.get("certificate")), base);
                 }
-                try {
-                  app->StartSignals(transmitter, interval, ca, cert, key, add_subjects, pep);
-                } catch (const std::exception &ex) {
-                  std::printf("ssf: not started: %s\n", ex.what());
+                std::string ca = raw.get("idpCa") ? material_of(string_of(raw.get("idpCa")), base) : "";
+  #if IYA_WSFED_PEP
+                DemoPep *pep = party.pep();
+  #else
+                DemoPep *pep = nullptr;
+  #endif
+                auto app = std::make_unique<DemoApp>(std::move(party));
+                if (!signals_off && !transmitter.empty() && !key.empty() && !cert.empty()) {
+                  int interval = 5000;
+                  if (ssf && ssf->get("pollIntervalMs") && ssf->get("pollIntervalMs")->type == Json::Number) {
+                    double n = 0;
+                    if (json_as_float(*ssf->get("pollIntervalMs"), n) && n > 0) interval = static_cast<int>(n);
+                  }
+                  try {
+                    app->StartSignals(transmitter, interval, ca, cert, key, add_subjects, pep);
+                  } catch (const std::exception &ex) {
+                    std::printf("ssf: not started: %s\n", ex.what());
+                  }
                 }
+                holder.app = std::move(app);
+              } catch (const std::exception &ex) {
+                holder.error = ex.what();
               }
-              holder.app = std::move(app);
-            } catch (const std::exception &ex) {
-              holder.error = ex.what();
             }
+            app_now = holder.app.get();
+            error_now = holder.error;
           }
-          if (!holder.app) {
+          if (!app_now) {
             response.status = 503;
             response.headers.push_back({"content-type", "text/plain"});
-            response.body = "not ready: " + holder.error + "\n";
+            response.body = "not ready: " + error_now + "\n";
             return response;
           }
-          DemoApp::Handled handled = holder.app->Handle(method, target, headers, body);
+          DemoApp::Handled handled = app_now->Handle(method, target, headers, body);
           response.status = handled.status;
           response.headers = handled.headers;
           response.body = std::move(handled.body);
           return response;
         },
-        &bound);
+        &bound, kMaxConcurrentRequests);
     std::printf("wsfed-caep demo on port %d\n", bound);
     std::fflush(stdout);
     for (;;) std::this_thread::sleep_for(std::chrono::hours(24));
