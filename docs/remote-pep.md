@@ -276,7 +276,7 @@ The relying party's WS-Federation key pair (`privateKey`, `certificate`) and its
 
 ### The embedded PEP's credentials
 
-**The service account.** The PEP signs in as a service account of its own (step 2): `pep-wsfed-demo` in the demo (`--pep-name`), with no password (`credential: none`), owned by `admin-write`, and a member of `remote-peps`. The install script creates it only when `GET /admin-api/users?user=` says it doesn't exist. The application's display name is `wsfed-caep-c demo`.
+**The service account.** The PEP signs in as a service account of its own (step 2): `pep-wsfed-demo` in the demo (`--pep-name`), with no password (`credential: none`), owned by `admin-write`, and a member of `remote-peps`. The install script creates it only when `GET /admin-api/users?user=` says it doesn't exist. The application's display name is `wsfed-caep demo`.
 
 **The key.** `pep.assertionKey`, an EC P-256 private key in PEM (RSA of 2048 bits or more is accepted). In the demo it is `generated/pep-key.pem`, made with `openssl genpkey` and created 0600. It is never printed and never in the image. Only its certificate request (`CN=<name>`) leaves the machine, to `POST /admin-api/xacml/issue-pep-credential` with `application` set to the application's identifier. That certifies the key for the account and binds the PEP to the application in one call.
 
