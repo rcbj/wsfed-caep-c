@@ -900,6 +900,19 @@ void TestLiveStatusReportsTheSignInWithoutTokens(void);
 void TestIdpCaChainIsTheTrustStore(void);
 void TestHostNameIsChecked(void);
 void TestConfigureWritesTheWholeChain(void);
+void TestGenerateKeysTakesARealmAPublicUrlAndKeepsTheNameWithCn(void);
+void TestSsfClientIdentityIsAPairAndBlankIsAbsent(void);
+void TestSubjectsHealthCountsAddAndRemove(void);
+void TestAnExpiredSessionIsNotTracked(void);
+void TestCApiDecideWithoutAPepIsUnavailable(void);
+void TestCApiReceiverOptions(void);
+#if IYA_WSFED_PEP_BUILT
+void TestCApiDecidePermitAndDenyFromAStub(void);
+void TestCApiDecideSessionDeniesAnUntrackedSession(void);
+void TestCApiPepStatus(void);
+#else
+void TestAPepSectionIsRefusedWithoutThePep(void);
+#endif
 
 int main(int argc, char **argv) {
   if (argc < 2) return 2;
@@ -956,6 +969,19 @@ int main(int argc, char **argv) {
   RUN(TestIdpCaChainIsTheTrustStore)
   RUN(TestHostNameIsChecked)
   RUN(TestConfigureWritesTheWholeChain)
+  RUN(TestGenerateKeysTakesARealmAPublicUrlAndKeepsTheNameWithCn)
+  RUN(TestSsfClientIdentityIsAPairAndBlankIsAbsent)
+  RUN(TestSubjectsHealthCountsAddAndRemove)
+  RUN(TestAnExpiredSessionIsNotTracked)
+  RUN(TestCApiDecideWithoutAPepIsUnavailable)
+  RUN(TestCApiReceiverOptions)
+#if IYA_WSFED_PEP_BUILT
+  RUN(TestCApiDecidePermitAndDenyFromAStub)
+  RUN(TestCApiDecideSessionDeniesAnUntrackedSession)
+  RUN(TestCApiPepStatus)
+#else
+  RUN(TestAPepSectionIsRefusedWithoutThePep)
+#endif
 #undef RUN
   fprintf(stderr, "unknown test %s\n", name);
   return 2;

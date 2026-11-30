@@ -46,6 +46,31 @@ std::vector<unsigned char> bn_bytes(const BIGNUM *bn) {
 
 }  // namespace
 
+std::string client_identity_problem(const std::string &cert_pem, const std::string &key_pem) {
+  BIO *cbio = BIO_new_mem_buf(cert_pem.data(), static_cast<int>(cert_pem.size()));
+  X509 *cert = cbio ? PEM_read_bio_X509(cbio, nullptr, nullptr, nullptr) : nullptr;
+  if (cbio) BIO_free(cbio);
+  if (!cert) {
+    ERR_clear_error();
+    return "the certificate holds no CERTIFICATE block";
+  }
+  BIO *kbio = BIO_new_mem_buf(key_pem.data(), static_cast<int>(key_pem.size()));
+  // An encrypted key is refused rather than prompted for.
+  EVP_PKEY *key = kbio ? PEM_read_bio_PrivateKey(kbio, nullptr, [](char *, int, int, void *) { return 0; }, nullptr)
+                       : nullptr;
+  if (kbio) BIO_free(kbio);
+  if (!key) {
+    ERR_clear_error();
+    X509_free(cert);
+    return "the key is not a readable unencrypted private key";
+  }
+  bool matches = X509_check_private_key(cert, key) == 1;
+  ERR_clear_error();
+  EVP_PKEY_free(key);
+  X509_free(cert);
+  return matches ? "" : "the certificate is not for the key";
+}
+
 std::shared_ptr<PKey> load_private_key(const std::string &pem) {
   if (pem.find("-----BEGIN ") == std::string::npos) {
     fail("config", "the private key or certificate cannot be read: not a PEM");

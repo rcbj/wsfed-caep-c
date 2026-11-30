@@ -34,7 +34,11 @@ A C function logs once with `fprintf(stderr, ...)` and returns an error. The C++
 
 ## Configuration
 
-JSON keys: `realm`, `replyUrl`, `idpMetadata`, `privateKey`, `certificate`, `idpCa`, `idpEntityId`, `clockSkewSeconds`, `wantAssertionsEncrypted`, `allowUnsolicited`, `requestTokenType`, `signals`, `ssf`, `pep`. `file:` and `env:` prefixes are accepted. The default subject attribute is `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier`. A `pep` section turns on the embedded iya-sts remote PEP ([docs/remote-pep.md](docs/remote-pep.md)); without it every decision is unavailable. The library always links [iya-pep-c](https://github.com/rcbj/iya-pep-c) at `c4f2c3adbd704d3c5d567cecc4e304d3b09dc622`.
+JSON keys: `realm`, `replyUrl`, `idpMetadata`, `privateKey`, `certificate`, `idpCa`, `idpEntityId`, `clockSkewSeconds`, `wantAssertionsEncrypted`, `allowUnsolicited`, `requestTokenType`, `signals`, `ssf`, `pep`. `file:` and `env:` prefixes are accepted. The default subject attribute is `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier`. A `pep` section turns on the embedded iya-sts remote PEP ([docs/remote-pep.md](docs/remote-pep.md)); without it every decision is unavailable.
+
+**The PEP is optional (`-DIYA_WSFED_PEP`, default `ON`).** With it on, CMake fetches [iya-pep-c](https://github.com/rcbj/iya-pep-c) pinned at commit `eb8d751db27bb3b6d5bc244e2be7f57440a73209` (never a branch) and links `iya::pep`. `-DIYA_WSFED_PEP=OFF` builds the library without iya-pep-c, and a configuration with a `pep` section is then refused at load with `pep is configured, and this build has no embedded PEP (build with -DIYA_WSFED_PEP=ON)`. The installed header `iya/wsfed_build.h` defines `IYA_WSFED_PEP` as 1 or 0, so a consumer sees the C++ PEP members (`RelyingParty::pep()`, `Decide`, `DecideSession`, `SignalsReceiver::Options::pep`) only when the library has them; `iya_wsfed_has_pep()` answers the same in C. The Conan option is `pep` (default `True`). The test and demo images build with it on, and the test image also builds and tests it off.
+
+`ssf.clientCertificate` and `ssf.clientKey` are the receiver's own TLS client identity. A blank string is absent, the two go together, and they must be a certificate and its key (any key type); otherwise the load fails with `ssf.clientCertificate and ssf.clientKey are not a TLS client identity: ...`.
 
 Sign-in uses `wa=wsignin1.0`, `wtrealm`, `wreply`, and `wctx`.
 
@@ -92,7 +96,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
   wsfed-caep metadata --config demo/wsfed.json
 ```
 
-With no `--cn`, `wsfed-caep generate-keys` writes `CN=wsfed-caep-c demo RP`, an OU of the realm cut at 64 characters, and a URI SAN of the realm. `--cn` sets that common name and nothing else. Key generation is the `wsfed-caep` command in the demo image.
+`wsfed-caep generate-keys` writes `CN=wsfed-caep-c demo RP` (or `--cn`), an OU of the realm cut at 64 characters, and a URI SAN of the realm; `--cn` changes only the common name. The realm is `--realm`, else the configuration's `realm` moved as the demo moves it: `--public-url` (or `PUBLIC_URL`) replaces its origin, else `PORT` replaces a loopback port. Key generation is the `wsfed-caep` command in the demo image.
 
 `python scripts/configure_iya_sts.py` registers the demo with iya-sts and writes its listener CA trust chain where `idpCa` names it (see above); rebuild the demo image afterwards. The container `PORT` wins over the shell `PORT`. The script calls `wsfed-caep` on `PATH` for key generation and does not import a Python protocol package.
 

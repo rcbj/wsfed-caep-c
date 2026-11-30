@@ -1,8 +1,8 @@
 # Using the iya-sts Remote PEP
 
-This library can ask iya-sts's authorization policy whether a signed-in person (the `HandleReply` result) may do something to a resource in your application, through an embedded **Remote PEP** (Policy Enforcement Point). The PEP itself is [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at commit `c4f2c3adbd704d3c5d567cecc4e304d3b09dc622` (`iya::pep`, header `iya/pep.hpp`). This library builds it from your configuration, turns a WS-Federation sign-in into the PEP's subject, and hands it policy-change events from its Shared Signals stream. The design is [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206).
+This library can ask iya-sts's authorization policy whether a signed-in person (the `HandleReply` result) may do something to a resource in your application, through an embedded **Remote PEP** (Policy Enforcement Point). The PEP itself is [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at commit `eb8d751db27bb3b6d5bc244e2be7f57440a73209` (`iya::pep`, header `iya/pep.hpp`). This library builds it from your configuration, turns a WS-Federation sign-in into the PEP's subject, and hands it policy-change events from its Shared Signals stream. The design is [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206).
 
-The library always links `iya::pep`. The PEP is off unless `wsfed.json` has a `pep` object. A section that names no `mode` is `local`.
+The PEP is part of the build unless CMake is given `-DIYA_WSFED_PEP=OFF` (see *Build*). It is off unless `wsfed.json` has a `pep` object. A section that names no `mode` is `local`.
 
 The PEP never permits by default. A decision is `Permit`, `Deny` or `Unavailable`, and `Unavailable` (no policy held yet, iya-sts unreachable or answering badly, an engine fault, or a fault while deciding, which the PEP catches) must be treated as a refusal. Every PEP failure is a 403: `Decision::HttpStatus()` is 200 for a Permit and 403 for a Deny and an `Unavailable` alike. `Decide` and `DecideSession` do not throw once the party has been created.
 
@@ -115,7 +115,11 @@ If the application's entry restricts its Shared Signals streams with `ssfAllowed
 
 ## Build
 
-There is no feature flag. `CMakeLists.txt` fetches `iya-pep-c` at the commit above and links `iya::pep` into `iya::wsfed`. A consumer that already links `iya::wsfed` has the PEP. `IYA_PEP_BUILD_TESTS` is forced off so the dependency's own suite, which reads its corpus from its source tree, is not built here. The Docker `test` stage and the demo build stage install `git` and `ca-certificates` on `debian:bookworm` so that fetch can run. `PepSuite` (`tests/pep_tests.cpp`) runs in `ctest` and does not skip.
+The PEP is optional, as the Rust library's `pep` feature is. The CMake option `IYA_WSFED_PEP` (default `ON`) fetches `iya-pep-c` pinned at the commit above, never a branch, and links `iya::pep` into `iya::wsfed`; the installed package config finds `iya_pep` only then. `-DIYA_WSFED_PEP=OFF` builds without it: the C++ PEP members are left out of `iya/wsfed.hpp` (the installed `iya/wsfed_build.h` defines `IYA_WSFED_PEP` as 0), every C decision is `unavailable`, and a `pep` section is refused when the configuration is loaded:
+
+`pep is configured, and this build has no embedded PEP (build with -DIYA_WSFED_PEP=ON)`
+
+Conan: `-o "iya-wsfed-caep/*:pep=False"` (default `True`); `iya_pep` is in `cpp_info.libs` only when it is on. `IYA_PEP_BUILD_TESTS` is forced off so the dependency's own suite, which reads its corpus from its source tree, is not built here. The Docker `test` stage and the demo build stage install `git` and `ca-certificates` on `debian:bookworm` so that fetch can run, and both build with the PEP on. `PepSuite` (`tests/pep_tests.cpp`) and the C API's PEP cases run in `ctest` and do not skip. The `test` stage then builds the library again with `-DIYA_WSFED_PEP=OFF`, runs its suite (including `TestAPepSectionIsRefusedWithoutThePep`) and checks that its installed package names no `iya_pep`.
 
 ## Configure
 
@@ -191,6 +195,40 @@ Only the properties the catalogue declares are sent.
 
 **Without a `pep` section**, every decision is `Unavailable` with `no pep section is configured` (a 403).
 
+### From C
+
+`include/iya_wsfed.h` has the same decisions. Each `*_json` member of `iya_wsfed_access` is a JSON object, or `NULL` for `{}`; anything else is refused with code `config`.
+
+```c
+iya_wsfed_access access = {0};
+access.action = "read";
+access.resource_type = "order";
+access.resource_id = "42";
+access.resource_properties_json = "{\"owner\":\"alice\"}";
+access.context_json = "{\"ip\":\"192.0.2.7\"}";
+iya_wsfed_decision decision;
+iya_wsfed_error err = {0};
+if (iya_wsfed_decide_session(party, receiver, session_id, login, &access, &decision, &err) == 0) {
+  respond(decision.http_status);           /* 200 only for "permit" */
+  /* decision.obligations_json and decision.advice_json: [{id, type, properties}] */
+  iya_wsfed_decision_free(&decision);
+}
+```
+
+| Function | What it does |
+|---|---|
+| `iya_wsfed_decide(party, login, access, out, err)` | `RelyingParty::Decide`. `login` `NULL` is a Deny (`no signed-in session`). |
+| `iya_wsfed_decide_session(party, receiver, local_id, login, access, out, err)` | `RelyingParty::DecideSession`: a Deny without asking when the receiver does not track `local_id`. |
+| `iya_wsfed_decision_free(decision)` | Frees `obligations_json` and `advice_json`. |
+| `iya_wsfed_pep_status(party, &json, err)` | The status below as a JSON object, `{}` without a `pep` section; free with `iya_wsfed_string_free`. |
+| `iya_wsfed_has_pep()` | 1 when the library was built with the PEP. |
+| `iya_wsfed_receiver_options_init(&options)`, `iya_wsfed_receiver_create(&options, on_end, user, log, log_user, err)` | A receiver with `tls_ca`, `tls_cert`, `tls_key`, `description`, `add_subjects` (1 after init) and `pep_of` (the party whose PEP the stream serves). Refused when `tls_key` is that PEP's key. |
+| `iya_wsfed_receiver_track_until`, `iya_wsfed_receiver_untrack`, `iya_wsfed_receiver_is_tracked` | Track a session with an expiry (Unix ms, 0 is never), stop tracking it, and ask whether it is tracked and unexpired. |
+| `iya_wsfed_receiver_subjects_health(receiver, &health)` | The Add/Remove Subject counters: `added`, `removed`, `refused` (4xx), `failed` (transport or 5xx), `last_error`. |
+| `iya_wsfed_ssf_client_certificate(party)`, `iya_wsfed_ssf_client_key(party)` | `ssf.clientCertificate` and `ssf.clientKey`, or `""`. |
+
+A `kind` is `"permit"`, `"deny"` or `"unavailable"`; `http_status` is 200 only for a Permit.
+
 ### Obligations
 
 A `Permit` can carry obligations, which your application must carry out before it grants the access (for example a `step-up` to a stronger `acr`). The PEP only hands you obligations of types you list in `supportedObligations`. A Permit carrying any other obligation is turned into a Deny, so an obligation is never silently dropped. `advice` (local mode) can be ignored.
@@ -224,7 +262,7 @@ The receiver keeps the PEP's view of the stream current: `requested` or `exclude
 
 ## Operate it
 
-- **Health.** `party.pep()->GetStatus()` reports whether the PEP is registered and running, whether it holds a policy (and which sync token), its decision counters and its current problems. It holds no secret, so it is safe on a health page. The demo's `GET /pep-status` and the `pep` field of `GET /live-status` are that status.
+- **Health.** `party.pep()->GetStatus()` (in C, `iya_wsfed_pep_status`, the same fields in camelCase with times in milliseconds or `null`) reports whether the PEP is registered and running, whether it holds a policy (and which sync token), its decision counters and its current problems. It holds no secret, so it is safe on a health page. The demo's `GET /pep-status` and the `pep` field of `GET /live-status` are that status.
 - **In the console.** The PEP appears under **Protocols → XACML → Remote PEPs** with its kind (`embedded`), application, mode, protocol version and whether its stream carries policy-change events. The application's page lists the PEPs bound to it.
 - **Rotating the key.** Generate a new key, certify it with `issue-pep-credential` (add `revokePrevious: true` to retire the old one), replace the file, and call `party.pep()->ReloadKey()` (or wait up to 30 s). The tokens bound to the old key are dropped.
 - **Audit.** In `local` mode each decision becomes an audit row in iya-sts (`authzen.remote.decision`). In `central` mode iya-sts records its own.
@@ -305,6 +343,6 @@ Run it again, for example with `--pep central` to switch modes: the account and 
 
 ## See also
 
-- [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at `c4f2c3adbd704d3c5d567cecc4e304d3b09dc622`: the library's own API. `PemThumbprint` is the RFC 7638 thumbprint this relying party calls.
+- [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at `eb8d751db27bb3b6d5bc244e2be7f57440a73209`: the library's own API. `PemThumbprint` is the RFC 7638 thumbprint this relying party calls.
 - iya-sts's [Remote PEP page](https://rcbj.github.io/iya-sts/v1.2.0/remote-pep.html), *An embedded PEP's application*: the service's side of the binding, registration and the scoped pull.
 - iya-sts's [CAEP events page](https://rcbj.github.io/iya-sts/v1.2.0/caep-events.html): the `pep-policies-changed` event.

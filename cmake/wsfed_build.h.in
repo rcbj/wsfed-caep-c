@@ -1,0 +1,8 @@
+/* SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+   SPDX-License-Identifier: MIT */
+#ifndef IYA_WSFED_BUILD_H
+#define IYA_WSFED_BUILD_H
+/* 1 when this build of the library carries the embedded iya-sts PEP
+   (configured with -DIYA_WSFED_PEP=ON), 0 when it does not. */
+#define IYA_WSFED_PEP @IYA_WSFED_HAS_PEP@
+#endif

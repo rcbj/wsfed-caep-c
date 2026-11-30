@@ -163,6 +163,95 @@ const char *iya_wsfed_receiver_person_id(iya_wsfed_receiver *receiver, const cha
 const char *iya_wsfed_receiver_stream_id(iya_wsfed_receiver *receiver);
 void iya_wsfed_receiver_free(iya_wsfed_receiver *receiver);
 
+/* As iya_wsfed_receiver_track, with the time the session ends in Unix
+   milliseconds (0 is never). An expired session is no longer tracked. */
+void iya_wsfed_receiver_track_until(iya_wsfed_receiver *receiver, const char *local_id, const char *name_id,
+                                    const char *name_id_format, const char *session_index, const char *subject_value,
+                                    const char *email, long long expires_at_ms);
+/* Stops tracking local_id; when it was the person's last session, asks the
+   transmitter to stop sending events about them (Remove Subject). */
+void iya_wsfed_receiver_untrack(iya_wsfed_receiver *receiver, const char *local_id);
+/* 1 when local_id is tracked and not expired. */
+int iya_wsfed_receiver_is_tracked(const iya_wsfed_receiver *receiver, const char *local_id);
+
+/* What the Add Subject and Remove Subject calls have done since the receiver
+   was made. Never retried: refused counts 4xx answers, failed transport
+   errors and 5xx. last_error is the latest refusal or failure, or "". */
+typedef struct iya_wsfed_subjects_health {
+  unsigned long long added;
+  unsigned long long removed;
+  unsigned long long refused;
+  unsigned long long failed;
+  char last_error[1024];
+} iya_wsfed_subjects_health;
+int iya_wsfed_receiver_subjects_health(const iya_wsfed_receiver *receiver, iya_wsfed_subjects_health *out);
+
+/* The Shared Signals receiver, with its TLS client identity, Add/Remove
+   Subject and the embedded PEP. tls_* NULL or "" are left out. add_subjects
+   is 1 (the default after iya_wsfed_receiver_options_init) or 0. pep_of is
+   the relying party whose PEP the stream serves, or NULL; it must outlive the
+   receiver, and is ignored by a build without the PEP. Refused when tls_key
+   is that PEP's key. */
+typedef struct iya_wsfed_receiver_options {
+  const char *transmitter;
+  int poll_interval_ms;
+  const char *tls_ca;
+  const char *tls_cert;
+  const char *tls_key;
+  const char *description;
+  int add_subjects;
+  const iya_wsfed_party *pep_of;
+} iya_wsfed_receiver_options;
+void iya_wsfed_receiver_options_init(iya_wsfed_receiver_options *options);
+iya_wsfed_receiver *iya_wsfed_receiver_create(const iya_wsfed_receiver_options *options, iya_wsfed_end_fn on_end,
+                                              void *user, iya_wsfed_log_fn log, void *log_user, iya_wsfed_error *err);
+
+/* The relying party's Shared Signals client identity (ssf.clientCertificate
+   and ssf.clientKey), "" when the configuration has none. */
+const char *iya_wsfed_ssf_client_certificate(const iya_wsfed_party *party);
+const char *iya_wsfed_ssf_client_key(const iya_wsfed_party *party);
+
+/* The embedded PEP. 1 when this build carries it (IYA_WSFED_PEP), 0 when not:
+   then a pep section is refused at load and every decision is "unavailable". */
+int iya_wsfed_has_pep(void);
+
+/* What is asked. The *_json members are JSON objects, or NULL for {}. */
+typedef struct iya_wsfed_access {
+  const char *action;
+  const char *resource_type;
+  const char *resource_id;
+  const char *action_properties_json;
+  const char *resource_properties_json;
+  const char *context_json;
+} iya_wsfed_access;
+
+/* kind is "permit", "deny" or "unavailable". A Permit is http_status 200 and
+   permit 1; everything else is 403. obligations_json and advice_json are the
+   Permit's obligations and advice, each a JSON array of {id, type,
+   properties} ("[]" otherwise); free both with iya_wsfed_decision_free. */
+typedef struct iya_wsfed_decision {
+  char kind[32];
+  char why[2048];
+  int http_status;
+  int permit;
+  char *obligations_json;
+  char *advice_json;
+} iya_wsfed_decision;
+
+/* login NULL is no signed-in session (a Deny). A missing pep section is
+   "unavailable" and does not fail the call; only bad arguments do. */
+int iya_wsfed_decide(const iya_wsfed_party *party, const iya_wsfed_login *login, const iya_wsfed_access *access,
+                     iya_wsfed_decision *out, iya_wsfed_error *err);
+/* A Deny without asking when receiver does not track local_id (or the
+   identity provider's session has ended). Otherwise iya_wsfed_decide. */
+int iya_wsfed_decide_session(const iya_wsfed_party *party, const iya_wsfed_receiver *receiver, const char *local_id,
+                             const iya_wsfed_login *login, const iya_wsfed_access *access, iya_wsfed_decision *out,
+                             iya_wsfed_error *err);
+void iya_wsfed_decision_free(iya_wsfed_decision *decision);
+/* The PEP's status as a JSON object ({} without a pep section), freed with
+   iya_wsfed_string_free. Holds no secret. */
+int iya_wsfed_pep_status(const iya_wsfed_party *party, char **json_out, iya_wsfed_error *err);
+
 iya_http_server *iya_http_serve(iya_http_handler_fn handler, void *user, int *port);
 void iya_http_server_close(iya_http_server *server);
 

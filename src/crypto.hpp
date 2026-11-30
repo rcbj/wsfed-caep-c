@@ -37,6 +37,8 @@ struct Cert {
 std::shared_ptr<PKey> load_private_key(const std::string &pem);
 std::shared_ptr<Cert> load_certificate(const std::string &pem);
 bool key_matches(const PKey &key, const Cert &cert);
+// Why cert_pem and key_pem are not a TLS client identity (any key type), or "".
+std::string client_identity_problem(const std::string &cert_pem, const std::string &key_pem);
 std::string cert_pem(X509 *cert);
 std::string private_pem(EVP_PKEY *key);
 std::string cert_common_name(X509 *cert);
