@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "iya/wsfed.hpp"
+#include "demo.hpp"
 
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -12,8 +13,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -428,6 +432,208 @@ void test_local_mode(const Fixture &fixture) {
   server.Close();
 }
 
+
+// oidc-caep-risc's live run (#46): a stream made while the PEP was central (no
+// event asked for) was found and reused by the local PEP's receiver, so
+// iya-sts never sent it pep-policies-changed. A reused stream now gets the
+// missing types PATCHed in, and the PEP reports the stream `requested`, or
+// `excluded` when the transmitter will not.
+void test_reused_stream_gets_the_policy_event(const Fixture &fixture) {
+  const std::string caep = "https://schemas.openid.net/secevent/caep/event-type/session-revoked";
+  std::mutex mu;
+  std::vector<std::string> events = {caep};
+  std::vector<std::string> patches;
+  bool refuse_patch = false;
+  int created = 0;
+  int port = 0;
+  auto stream_json = [&](bool with_delivery) {
+    std::string base = "http://127.0.0.1:" + std::to_string(port);
+    std::string list;
+    for (const auto &event : events) list += (list.empty() ? "\"" : ",\"") + event + "\"";
+    std::string out = "{\"stream_id\":\"old\",\"iss\":\"" + base + "\",\"aud\":\"my-app\",";
+    if (with_delivery) {
+      out += "\"delivery\":{\"method\":\"urn:ietf:rfc:8936\",\"endpoint_url\":\"" + base + "/ssf/poll/old\"},";
+    }
+    return out + "\"events_requested\":[" + list + "],\"events_delivered\":[" + list + "]}";
+  };
+  iya::wsfed::HttpServer server(
+      [&](const std::string &method, const std::string &target, const std::vector<std::pair<std::string, std::string>> &,
+          const std::string &body) {
+        iya::wsfed::HttpResponse response;
+        response.headers.push_back({"content-type", "application/json"});
+        std::string path = target.substr(0, target.find('?'));
+        std::string base = "http://127.0.0.1:" + std::to_string(port);
+        auto send = [&](int status, const std::string &text) {
+          response.status = status;
+          response.body = text;
+        };
+        std::lock_guard<std::mutex> lock(mu);
+        if (path == "/.well-known/ssf-configuration") {
+          send(200, "{\"issuer\":\"" + base + "\",\"jwks_uri\":\"" + base + "/jwks\",\"configuration_endpoint\":\"" + base +
+                        "/ssf/stream\",\"delivery_methods_supported\":[\"urn:ietf:rfc:8936\"]}");
+        } else if (path == "/jwks") {
+          send(200, "{\"keys\":[]}");
+        } else if (path == "/ssf/stream" && method == "GET") {
+          send(200, "[" + stream_json(true) + "]");
+        } else if (path == "/ssf/stream" && method == "PATCH") {
+          patches.push_back(body);
+          if (refuse_patch) {
+            send(405, "{\"err\":\"method_not_allowed\"}");
+          } else {
+            iya::pep::J parsed = iya::pep::Parse(body);
+            const iya::pep::J *asked = parsed.find("events_requested");
+            if (asked && asked->type == iya::pep::JType::Array) {
+              events.clear();
+              for (const auto &item : asked->a) events.push_back(item.s);
+            }
+            // An answer without delivery: the receiver keeps the one it listed.
+            send(200, stream_json(false));
+          }
+        } else if (path == "/ssf/stream" && method == "POST") {
+          created++;
+          send(500, "{\"err\":\"not expected\"}");
+        } else if (path.compare(0, 10, "/ssf/poll/") == 0) {
+          send(200, "{\"sets\":{},\"moreAvailable\":false}");
+        } else if (path == "/oauth2/token") {
+          send(200, "{\"access_token\":\"pep-token\",\"token_type\":\"DPoP\",\"expires_in\":300}");
+        } else if (path == "/xacml/pep/register") {
+          send(201, "{\"registered\":true}");
+        } else if (path == "/xacml/pep/heartbeat") {
+          send(200, "{\"acknowledged\":true,\"current\":true}");
+        } else if (path == "/xacml/pep/authzen-catalogue") {
+          send(200, "{\"syncToken\":\"c1\",\"rows\":[],\"settings\":{\"obligationsProfile\":false}}");
+        } else if (path == "/xacml/pep/policies") {
+          send(503, "{\"error\":\"server_error\"}");
+        } else if (path == "/admin-api/pep-audit") {
+          send(200, "{\"acknowledged\":0}");
+        } else {
+          send(404, "{\"error\":\"not_found\"}");
+        }
+        return response;
+      },
+      &port);
+  std::string key = ec_pkcs8();
+  write_file(fixture.dir + "/reuse.pem", key);
+  std::string json = fixture.base_json();
+  json.insert(1, "\"signals\":false,");
+  // The section's signals false makes the PEP start out reporting none: a
+  // requested stream can only come from the receiver.
+  json.insert(json.size() - 1, std::string(",\"pep\":{\"name\":\"pep-reuse\",\"mode\":\"local\",\"signals\":false,"
+                                            "\"pollIntervalMs\":60000,\"heartbeatIntervalMs\":60000,\"assertionKey\":\"") +
+                                    fixture.dir + "/reuse.pem\",\"pdpUrl\":\"http://127.0.0.1:" + std::to_string(port) + "\"}");
+  auto party = iya::wsfed::RelyingParty::Create(json, fixture.dir);
+  expect(party.pep() != nullptr, "the reuse test has a pep");
+  if (!party.pep()) {
+    server.Close();
+    return;
+  }
+  std::vector<std::string> errors;
+  std::vector<std::string> infos;
+  std::mutex log_mu;
+  auto receiver_for = [&]() {
+    iya::wsfed::SignalsReceiver::Options options;
+    options.poll_interval_ms = 60000;
+    options.add_subjects = false;
+    options.pep = party.pep();
+    options.log = [&](const std::string &level, const std::string &message) {
+      std::lock_guard<std::mutex> lock(log_mu);
+      (level == "error" ? errors : infos).push_back(message);
+    };
+    return std::make_unique<iya::wsfed::SignalsReceiver>(
+        "http://127.0.0.1:" + std::to_string(port), [](const std::vector<std::string> &, const iya::wsfed::SignalEvent &) {},
+        options);
+  };
+  auto patch_count = [&]() {
+    std::lock_guard<std::mutex> lock(mu);
+    return patches.size();
+  };
+  auto receiver = receiver_for();
+  receiver->Start();
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    expect(created == 0, "the stream was reused, not made again");
+    expect(patches.size() == 1, "one PATCH adds the missing event types");
+    if (!patches.empty()) {
+      expect_has(patches[0], "\"stream_id\":\"old\"", "the PATCH names the stream");
+      expect_has(patches[0], caep.c_str(), "what the stream asked for before is kept");
+      expect_has(patches[0], iya::pep::kPoliciesChangedEvent, "the policy event is added");
+    }
+  }
+  expect(receiver->StreamId() == "old", "the reused stream is the one polled");
+  expect(party.pep()->GetStatus().event_stream == iya::pep::EventStream::Requested,
+         "the PEP reports the stream requested once the PATCH is accepted");
+  {
+    std::lock_guard<std::mutex> lock(log_mu);
+    expect(errors.empty(), "an accepted PATCH logs no error");
+    bool kept = false;
+    for (const auto &line : infos) {
+      if (line.find("/ssf/poll/old") != std::string::npos) kept = true;
+    }
+    expect(kept, "the delivery the listing gave is kept when the PATCH answer has none");
+  }
+  receiver->Stop();
+  receiver.reset();
+
+  // Nothing missing: no PATCH.
+  receiver = receiver_for();
+  receiver->Start();
+  receiver->Stop();
+  receiver.reset();
+  expect(patch_count() == 1, "a stream that already carries the event is left alone");
+
+  // A transmitter that refuses: the receiver still starts, says so, and the
+  // PEP reports the event excluded.
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    events = {caep};
+    refuse_patch = true;
+  }
+  receiver = receiver_for();
+  bool started = true;
+  try {
+    receiver->Start();
+  } catch (const std::exception &) {
+    started = false;
+  }
+  expect(started, "a refused PATCH does not stop the receiver starting");
+  expect(patch_count() == 2, "the refused PATCH was sent");
+  {
+    std::lock_guard<std::mutex> lock(log_mu);
+    bool said = false;
+    for (const auto &line : errors) {
+      if (line.find("answered 405") != std::string::npos) said = true;
+    }
+    expect(said, "the refusal goes to the log as an error");
+  }
+  expect(party.pep()->GetStatus().event_stream == iya::pep::EventStream::Excluded,
+         "running, and the stream does not carry the event: excluded");
+  receiver->Stop();
+  expect(party.pep()->GetStatus().event_stream == iya::pep::EventStream::Down, "a stopped receiver hears nothing");
+  receiver.reset();
+  party.pep()->Stop();
+  server.Close();
+}
+
+// The demo's PEP status is for a signed-in browser only, as the Rust demo has
+// it: 401 to anyone else.
+void test_pep_status_needs_a_sign_in(const Fixture &fixture) {
+  std::string key = ec_pkcs8();
+  write_file(fixture.dir + "/status.pem", key);
+  std::string json = fixture.base_json();
+  json.insert(1, "\"signals\":false,");
+  json.insert(json.size() - 1, std::string(",\"pep\":{\"name\":\"pep-status\",\"mode\":\"central\",\"assertionKey\":\"") + fixture.dir +
+                                    "/status.pem\",\"pdpUrl\":\"http://127.0.0.1:9\",\"timeoutMs\":100,\"pollIntervalMs\":60000,"
+                                    "\"fallbackPollMs\":60000,\"heartbeatIntervalMs\":60000}");
+  iya::wsfed::DemoApp app(iya::wsfed::RelyingParty::Create(json, fixture.dir));
+  auto anonymous = app.Handle("GET", "/pep-status", {}, "");
+  expect(anonymous.status == 401, "/pep-status is 401 without a sign-in");
+  expect(anonymous.body.find("assertion") == std::string::npos && anonymous.body.find("{") == std::string::npos,
+         "a 401 carries no status");
+  auto forged = app.Handle("GET", "/pep-status", {{"cookie", "sid=not-a-session"}}, "");
+  expect(forged.status == 401, "/pep-status is 401 for a cookie that names no session");
+  app.Close();
+}
+
 }  // namespace
 
 int main() {
@@ -439,6 +645,8 @@ int main() {
   test_defaults(fixture);
   test_receiver_refuses_its_own_key(fixture);
   test_local_mode(fixture);
+  test_reused_stream_gets_the_policy_event(fixture);
+  test_pep_status_needs_a_sign_in(fixture);
   if (g_failed) {
     std::cerr << g_failed << " pep check(s) failed\n";
     return 1;

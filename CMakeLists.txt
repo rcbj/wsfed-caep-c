@@ -28,19 +28,14 @@ find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 find_package(LibXml2 REQUIRED)
 
-# The embedded PEP (rcbj/iya-pep-c at this commit). Its own install(EXPORT) would
-# claim iya_pep, and a target can belong to one export set, so those install()
-# commands are not recorded. This package exports iya_pep beside iya_wsfed.
+# The embedded PEP is iya-pep, fetched at this commit. Its own suite stays off.
+# iya-pep installs itself (its library, headers and its iya_pep CMake package);
+# this package's config finds it with find_dependency(iya_pep).
 include(FetchContent)
 FetchContent_Declare(iya_pep
   GIT_REPOSITORY https://github.com/rcbj/iya-pep-c.git
   GIT_TAG c4f2c3adbd704d3c5d567cecc4e304d3b09dc622)
 set(IYA_PEP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-macro(install)
-endmacro()
-macro(iya_wsfed_real_install)
-  _install(${ARGV})
-endmacro()
 FetchContent_MakeAvailable(iya_pep)
 
 # Static or shared as BUILD_SHARED_LIBS says (static when it is unset).
@@ -74,26 +69,26 @@ set_target_properties(iya_wsfed PROPERTIES
   SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
   # libiya_pep is installed beside this library. Debian's DT_RUNPATH on a
   # consumer does not apply to a dependency of a dependency, so this library
-  # has to name its own directory.
+  # has to name its own directory. BUILD_RPATH stays CMake's, so ctest finds
+  # iya-pep under the FetchContent build tree.
   INSTALL_RPATH "$ORIGIN")
 
 # The library, its public headers (include/ holds nothing else), and a CMake package:
 #   find_package(iya_wsfed REQUIRED)
 #   target_link_libraries(app PRIVATE iya::wsfed)
-iya_wsfed_real_install(TARGETS iya_wsfed iya_pep EXPORT iya_wsfedTargets
+install(TARGETS iya_wsfed EXPORT iya_wsfedTargets
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-iya_wsfed_real_install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-iya_wsfed_real_install(DIRECTORY ${iya_pep_SOURCE_DIR}/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-iya_wsfed_real_install(EXPORT iya_wsfedTargets NAMESPACE iya:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/iya_wsfed)
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(EXPORT iya_wsfedTargets NAMESPACE iya:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/iya_wsfed)
 configure_package_config_file(cmake/iya_wsfedConfig.cmake.in
   ${CMAKE_CURRENT_BINARY_DIR}/iya_wsfedConfig.cmake
   INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/iya_wsfed)
 write_basic_package_version_file(${CMAKE_CURRENT_BINARY_DIR}/iya_wsfedConfigVersion.cmake
   COMPATIBILITY SameMinorVersion)
-iya_wsfed_real_install(FILES
+install(FILES
   ${CMAKE_CURRENT_BINARY_DIR}/iya_wsfedConfig.cmake
   ${CMAKE_CURRENT_BINARY_DIR}/iya_wsfedConfigVersion.cmake
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/iya_wsfed)
@@ -107,7 +102,7 @@ add_executable(wsfed-caep src/cli_main.cpp)
 target_link_libraries(wsfed-caep PRIVATE iya_wsfed)
 add_executable(wsfed-demo src/demo_main.cpp)
 target_link_libraries(wsfed-demo PRIVATE iya_wsfed_demo)
-iya_wsfed_real_install(TARGETS wsfed-caep wsfed-demo RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS wsfed-caep wsfed-demo RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
 if(IYA_WSFED_BUILD_TESTS)

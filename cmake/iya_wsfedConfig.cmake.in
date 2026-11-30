@@ -6,6 +6,7 @@ include(CMakeFindDependencyMacro)
 find_dependency(OpenSSL)
 find_dependency(Threads)
 find_dependency(LibXml2)
+find_dependency(iya_pep)
 
 include("${CMAKE_CURRENT_LIST_DIR}/iya_wsfedTargets.cmake")
 check_required_components(iya_wsfed)

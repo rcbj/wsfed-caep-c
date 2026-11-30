@@ -68,7 +68,8 @@ class IyaWsfedCaepConan(ConanFile):
     def package_info(self):
         self.cpp_info.set_property("cmake_file_name", "iya_wsfed")
         self.cpp_info.set_property("cmake_target_name", "iya::wsfed")
-        self.cpp_info.libs = ["iya_wsfed"]
+        # libiya_pep is installed beside libiya_wsfed, which links it.
+        self.cpp_info.libs = ["iya_wsfed", "iya_pep"]
         if self.settings.os in ["Linux", "FreeBSD"]:
             self.cpp_info.system_libs.append("pthread")
         if not self.options.shared:

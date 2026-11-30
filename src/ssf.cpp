@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <functional>
+#include <optional>
 #include <thread>
 
 namespace iya::wsfed {
@@ -558,6 +559,60 @@ struct SignalsReceiver::Impl {
     return keys;
   }
 
+  // A stream found rather than created can predate an event type this
+  // receiver asks for now: the embedded PEP's pep-policies-changed, added once
+  // the configuration gained a pep section (or moved from central to local).
+  // Reused as it was, the transmitter never sends that type and the PEP hears
+  // of a change only on its fallback poll. PATCH merges the missing types in
+  // (SSF 1.0, updating a stream). A transmitter that refuses leaves the stream
+  // as it was, the refusal goes to the log as an error, and the receiver still
+  // starts.
+  Json with_requested_events(const Json &stream, const std::string &endpoint) {
+    auto listed = [&](const char *name) -> std::optional<std::vector<std::string>> {
+      const Json *list = stream.get(name);
+      if (!list || list->type != Json::Array) return std::nullopt;
+      std::vector<std::string> out;
+      for (const auto &item : list->arr) {
+        if (item.type == Json::String) out.push_back(item.text);
+      }
+      return out;
+    };
+    std::optional<std::vector<std::string>> requested = listed("events_requested");
+    if (!requested) requested = listed("events_delivered");
+    if (!requested) return stream;
+    std::vector<std::string> missing;
+    for (const auto &event : events_requested) {
+      if (!contains_str(*requested, event)) missing.push_back(event);
+    }
+    if (missing.empty()) return stream;
+    std::string stream_id = string_of(stream.get("stream_id"));
+    std::string names;
+    for (const auto &event : missing) names += (names.empty() ? "" : ", ") + event;
+    Json body = j_obj();
+    j_put(body, "stream_id", j_string(stream_id));
+    Json merged = j_arr();
+    for (const auto &event : *requested) merged.arr.push_back(j_string(event));
+    for (const auto &event : missing) merged.arr.push_back(j_string(event));
+    j_put(body, "events_requested", std::move(merged));
+    std::string line;
+    try {
+      HttpResult answer = call("PATCH", endpoint, &body);
+      Json updated = parse_body(answer.body);
+      if (answer.status == 200 && updated.type == Json::Object && string_of(updated.get("stream_id")) == stream_id) {
+        const Json *delivery = stream.get("delivery");
+        if (!updated.has("delivery") && delivery) j_put(updated, "delivery", *delivery);
+        return updated;
+      }
+      std::string text = json_dump(updated);
+      if (text.size() > 300) text.resize(300);
+      line = "ssf: adding " + names + " to stream " + stream_id + " answered " + itoa_i(answer.status) + ": " + text;
+    } catch (const std::exception &err) {
+      line = "ssf: adding " + names + " to stream " + stream_id + " failed: " + err.what();
+    }
+    note("error", line);
+    return stream;
+  }
+
   Json ensure_stream() {
     std::string endpoint;
     {
@@ -576,7 +631,7 @@ struct SignalsReceiver::Impl {
       for (const Json *item : all) {
         if (!item || item->type != Json::Object || string_of(item->get("stream_id")).empty()) continue;
         const Json *delivery = item->get("delivery");
-        if (delivery && string_of(delivery->get("method")) == kPoll) return *item;
+        if (delivery && string_of(delivery->get("method")) == kPoll) return with_requested_events(*item, endpoint);
       }
     } else if (answer.status != 404) {
       std::string text = json_dump(parsed);
@@ -836,7 +891,10 @@ struct SignalsReceiver::Impl {
     std::exception_ptr err;
     try {
       result = poll_now();
-      report_stream(pep_stream);
+      // Under mu, so a poll that lands while Stop runs cannot report the
+      // stream back after Stop reported it down.
+      std::lock_guard<std::mutex> lock(mu);
+      report_stream(running ? pep_stream : std::optional<iya::pep::EventStream>(iya::pep::EventStream::Down));
     } catch (...) {
       if (pep) report_stream(iya::pep::EventStream::Down);
       err = std::current_exception();
@@ -966,8 +1024,8 @@ void SignalsReceiver::Stop() {
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
     impl_->running = false;
+    if (impl_->pep) impl_->report_stream(iya::pep::EventStream::Down);
   }
-  if (impl_->pep) impl_->report_stream(iya::pep::EventStream::Down);
   {
     std::lock_guard<std::mutex> lock(impl_->stop_mu);
     impl_->stop = true;

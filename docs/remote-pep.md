@@ -287,7 +287,7 @@ When `demo/wsfed.json` has a `pep` section, the demo protects two pages. Both ar
 - `GET /orders/<id>` is `read` on resource type `order` and id the path segment. Any other method is `write`. An empty id or an extra slash is 404. The demo policy permits `read` when the sign-in carried an `acr`.
 - `GET /attribute-protected` is `read` on resource type `attribute-protected` and id `attr1`. The policy permits it when the person's directory attribute `attr1` is `abc123`, which the PEP asks iya-sts's PIP for. It is not in the assertion.
 
-Signed in, the bar links Home, Order 42 and Attribute-protected, and the page shows the username (the `username`, `upn`, `name` or `preferred_username` claim, else the NameID). `GET /live-status` carries `GetStatus()` under `pep` when a section is configured, after `events`. `GET /pep-status` answers the same status as JSON, or `{"configured":false}`. Neither page carries a secret. There is no separate policy-enforcement tab.
+Signed in, the bar links Home, Order 42 and Attribute-protected, and the page shows the username (the `username`, `upn`, `name` or `preferred_username` claim, else the NameID). `GET /live-status` carries `GetStatus()` under `pep` when a section is configured, after `events`. `GET /pep-status` answers the same status as JSON, or `{"configured":false}`, to a signed-in browser and 401 to anyone else. Neither page carries a secret. There is no separate policy-enforcement tab.
 
 The install script sets the demo up with its PEP in one command, after registering the relying party:
 

@@ -571,6 +571,17 @@ DemoApp::Handled DemoApp::Handle(const std::string &method_in, const std::string
     }
   }
   if (path == "/pep-status" && method == "GET") {
+    // For a signed-in browser only, like the page that shows it. Nothing in it
+    // is secret: counts, times, tokens naming policy versions, and the PEP
+    // key's public thumbprint.
+    RelyingParty::LoginResult viewer;
+    if (!impl_->signed_in_as(sid, viewer)) {
+      out.status = 401;
+      out.headers.push_back({"content-type", "text/plain; charset=utf-8"});
+      out.headers.push_back({"cache-control", "no-store"});
+      out.body = "sign in first";
+      return out;
+    }
     out.headers.push_back({"content-type", "application/json"});
     out.headers.push_back({"cache-control", "no-store"});
     Json status = pep_status_object(impl_->party.pep());
