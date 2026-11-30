@@ -71,7 +71,11 @@ set_target_properties(iya_wsfed PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   VERSION ${PROJECT_VERSION}
   # 0.x: every minor version may break the ABI.
-  SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR})
+  SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
+  # libiya_pep is installed beside this library. Debian's DT_RUNPATH on a
+  # consumer does not apply to a dependency of a dependency, so this library
+  # has to name its own directory.
+  INSTALL_RPATH "$ORIGIN")
 
 # The library, its public headers (include/ holds nothing else), and a CMake package:
 #   find_package(iya_wsfed REQUIRED)

@@ -9,3 +9,12 @@ find_dependency(LibXml2)
 
 include("${CMAKE_CURRENT_LIST_DIR}/iya_wsfedTargets.cmake")
 check_required_components(iya_wsfed)
+
+# lib/cmake/iya_wsfed -> the library directory. A shared consumer links
+# libiya_pep as well as libiya_wsfed; both are installed there. The link
+# line has to carry that directory or the loader does not find libiya_pep.
+get_filename_component(_IYA_WSFED_LIBDIR "${CMAKE_CURRENT_LIST_DIR}/../../" ABSOLUTE)
+if(TARGET iya::wsfed)
+  set_property(TARGET iya::wsfed APPEND PROPERTY
+    INTERFACE_LINK_OPTIONS "-Wl,-rpath,${_IYA_WSFED_LIBDIR}")
+endif()
