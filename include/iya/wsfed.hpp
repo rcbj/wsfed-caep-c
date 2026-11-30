@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "iya/pep.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -79,6 +81,8 @@ struct JwsVerified {
 
 JwsVerified VerifyCompactJws(const std::string &token, const std::string &keys_json);
 
+class SignalsReceiver;
+
 class RelyingParty {
  public:
   struct LoginRequest {
@@ -115,6 +119,9 @@ class RelyingParty {
     std::string assertion_id;
     std::int64_t not_on_or_after_ms = 0;
     std::int64_t authn_instant_ms = 0;
+    // The assertion's SessionNotOnOrAfter, when the identity provider sent one.
+    // Absent is not an ended session. Distinct from the bearer confirmation above.
+    std::optional<std::int64_t> session_not_on_or_after_ms;
     std::vector<Attribute> attributes;
   };
 
@@ -138,12 +145,26 @@ class RelyingParty {
   std::string PassiveEndpoint() const;
   std::vector<std::string> TokenTypesOffered() const;
   int SigningCertificateCount() const;
+  // The embedded PEP, or null when the configuration has no pep section.
+  // The party owns it and stops it.
+  iya::pep::Pep *pep() const;
+  const std::string &SsfClientCertificatePem() const;
+  const std::string &SsfClientKeyPem() const;
+  // 200 only for a Permit. No pep section is Unavailable (403). Never throws.
+  iya::pep::Decision Decide(const LoginResult &login, const iya::pep::Access &access) const;
+  // Denies an ended or untracked sign-in without asking. Otherwise Decide.
+  iya::pep::Decision DecideSession(const SignalsReceiver &receiver, const std::string &local_id,
+                                   const LoginResult &login, const iya::pep::Access &access) const;
 
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
   explicit RelyingParty(std::unique_ptr<Impl> impl);
 };
+
+// The PEP subject for a validated sign-in. The id is the name claim, else
+// the NameID. nameidentifier is never the id.
+iya::pep::Subject SubjectOfLogin(const RelyingParty::LoginResult &login);
 
 struct SignalEvent {
   std::string type;
@@ -167,6 +188,12 @@ class SignalsReceiver {
     std::string tls_cert;
     std::string tls_key;
     std::function<void(const std::string &level, const std::string &message)> log;
+    // Add Subject at sign-in and Remove Subject when that person's last
+    // sign-in ends. A refusal is recorded and never fails the sign-in.
+    bool add_subjects = true;
+    // Non-owning. Events and the application subject are asked only when
+    // this PEP wants them (local mode, or a central Permit cache).
+    iya::pep::Pep *pep = nullptr;
   };
   using EndFn = std::function<void(const std::vector<std::string> &ids, const SignalEvent &event)>;
   using HandlerFn = std::function<void(const SignalEvent &event)>;
@@ -185,6 +212,7 @@ class SignalsReceiver {
   void Track(const std::string &local_id, const std::string &name_id, const std::string &name_id_format,
              const std::string &session_index, const std::string &subject_value, const std::string &email);
   void Untrack(const std::string &local_id);
+  bool IsTracked(const std::string &local_id) const;
   std::vector<std::string> SessionsByPerson(const std::string &person) const;
   std::string StreamId() const;
 

@@ -28,6 +28,16 @@ find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 find_package(LibXml2 REQUIRED)
 
+# The embedded PEP is iya-pep, fetched at this commit. Its own suite stays off.
+# iya-pep installs itself (its library, headers and its iya_pep CMake package);
+# this package's config finds it with find_dependency(iya_pep).
+include(FetchContent)
+FetchContent_Declare(iya_pep
+  GIT_REPOSITORY https://github.com/rcbj/iya-pep-c.git
+  GIT_TAG c4f2c3adbd704d3c5d567cecc4e304d3b09dc622)
+set(IYA_PEP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(iya_pep)
+
 # Static or shared as BUILD_SHARED_LIBS says (static when it is unset).
 add_library(iya_wsfed
   src/crypto.cpp
@@ -39,6 +49,7 @@ add_library(iya_wsfed
   src/encryption.cpp
   src/token.cpp
   src/party.cpp
+  src/pep_wire.cpp
   src/ssf.cpp
   src/cli.cpp
   src/c_api.cpp)
@@ -47,7 +58,7 @@ target_include_directories(iya_wsfed
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(iya_wsfed PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads LibXml2::LibXml2)
+target_link_libraries(iya_wsfed PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads LibXml2::LibXml2 iya::pep)
 # The C++ headers need C++17; a consumer gets that from the target.
 target_compile_features(iya_wsfed PUBLIC cxx_std_17)
 set_target_properties(iya_wsfed PROPERTIES
@@ -55,7 +66,12 @@ set_target_properties(iya_wsfed PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   VERSION ${PROJECT_VERSION}
   # 0.x: every minor version may break the ABI.
-  SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR})
+  SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
+  # libiya_pep is installed beside this library. Debian's DT_RUNPATH on a
+  # consumer does not apply to a dependency of a dependency, so this library
+  # has to name its own directory. BUILD_RPATH stays CMake's, so ctest finds
+  # iya-pep under the FetchContent build tree.
+  INSTALL_RPATH "$ORIGIN")
 
 # The library, its public headers (include/ holds nothing else), and a CMake package:
 #   find_package(iya_wsfed REQUIRED)
@@ -151,4 +167,9 @@ foreach(case ${WSFED_CASES})
 endforeach()
 add_test(NAME CppSmoke COMMAND wsfed_cpp_smoke)
 set_tests_properties(CppSmoke PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+add_executable(wsfed_pep_tests tests/pep_tests.cpp)
+target_link_libraries(wsfed_pep_tests PRIVATE iya_wsfed_demo iya_wsfed OpenSSL::Crypto)
+target_include_directories(wsfed_pep_tests PRIVATE include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_test(NAME PepSuite COMMAND wsfed_pep_tests)
+set_tests_properties(PepSuite PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 60)
 endif()

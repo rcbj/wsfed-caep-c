@@ -345,6 +345,7 @@ RelyingParty::LoginResult validate_token(const std::string &wresult, TokenIn ctx
   login.encrypted = encrypted;
   login.assertion_id = assertion_id;
   login.not_on_or_after_ms = confirmed_until;
+  if (has_session_not) login.session_not_on_or_after_ms = session_not_ms;
   std::string name_format = attr_or(name_id, "Format");
   if (!name_format.empty()) login.name_id_format = name_format;
   std::string nq = attr_or(name_id, "NameQualifier");

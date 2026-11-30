@@ -4,7 +4,7 @@ Server-side WS-Federation 1.2 passive relying party for C and C++. One implement
 
 The library accepts SAML 2.0 bearer assertions, reads identity-provider federation metadata, writes relying-party metadata, verifies XML signatures, decrypts encrypted assertions, and remembers assertion ids so a bearer token cannot be replayed. A Shared Signals poll receiver for CAEP and RISC is included. The relying party does not start that receiver.
 
-Version 0.1.2. License: MIT. `develop` and `main` are the same commit when this tree is published.
+Version 0.1.3. License: MIT. `develop` and `main` are the same commit when this tree is published.
 
 ## Call surfaces
 
@@ -34,7 +34,7 @@ A C function logs once with `fprintf(stderr, ...)` and returns an error. The C++
 
 ## Configuration
 
-JSON keys: `realm`, `replyUrl`, `idpMetadata`, `privateKey`, `certificate`, `idpCa`, `idpEntityId`, `clockSkewSeconds`, `wantAssertionsEncrypted`, `allowUnsolicited`, `requestTokenType`, `signals`, `ssf`. `file:` and `env:` prefixes are accepted. The default subject attribute is `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier`.
+JSON keys: `realm`, `replyUrl`, `idpMetadata`, `privateKey`, `certificate`, `idpCa`, `idpEntityId`, `clockSkewSeconds`, `wantAssertionsEncrypted`, `allowUnsolicited`, `requestTokenType`, `signals`, `ssf`, `pep`. `file:` and `env:` prefixes are accepted. The default subject attribute is `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier`. A `pep` section turns on the embedded iya-sts remote PEP ([docs/remote-pep.md](docs/remote-pep.md)); without it every decision is unavailable. The library always links [iya-pep-c](https://github.com/rcbj/iya-pep-c) at `c4f2c3adbd704d3c5d567cecc4e304d3b09dc622`.
 
 Sign-in uses `wa=wsignin1.0`, `wtrealm`, `wreply`, and `wctx`.
 
@@ -58,9 +58,9 @@ The suite runs in the `test` stage. It does not run on `docker build .`.
 python3 scripts/live_iya_sts.py
 ```
 
-The script starts the latest `main` of iya-sts in a container (memory mode, no persistence, no clustering), registers the demo with it, signs in through the demo, emits CAEP `credential-change` and then `session-revoked`, and requires the demo's `GET /live-status` to show both, the second one with the local session ended. It prints JSON ending in `"ok": true`. `IYA_STS_URL` uses an iya-sts that is already running (and does not stop it), `IYA_STS_IMAGE` starts a fresh container from that image, and otherwise iya-sts `main` is cloned and built. `LIVE_STS_PORT` (default 18529) and `LIVE_DEMO_PORT` (default 18629) are the host ports. The library and the demo build and run only in containers; the script needs the host's `python3` (standard library) and Docker.
+The script starts the latest `main` of iya-sts in a container (memory mode, no persistence, no clustering), registers the demo with it, signs in through the demo, emits CAEP `credential-change` and then `session-revoked`, and requires the demo's `GET /live-status` to show both, the second one with the local session ended. It prints JSON ending in `"ok": true`. `IYA_STS_URL` uses an iya-sts that is already running (and does not stop it), `IYA_STS_IMAGE` starts a fresh container from that image, and otherwise iya-sts `main` is cloned and built. `LIVE_STS_PORT` (default 18529) and `LIVE_DEMO_PORT` (default 18629) are the host ports. The library and the demo build and run only in containers; the script needs the host's `python3` (standard library) and Docker. `--pep` (or `LIVE_PEP=1`) registers a central PEP, checks `GET /orders/42` and `GET /attribute-protected`, then restarts the demo in local mode and checks the same pages, including a policy change carried by `pep-policies-changed`. The printed JSON then also has `pep.central` and `pep.local`.
 
-`GET /live-status` answers `{"signedIn", "subject", "receiver", "events": [{"type", "jti"}]}` and never a token or an assertion. iya-sts `main` puts the assertion id in `SessionIndex`, so a `session-revoked` event matches no tracked session; the demo then ends its one local session and untracks it.
+`GET /live-status` answers `{"signedIn", "subject", "receiver", "events": [{"type", "jti"}]}` and, when a `pep` section is configured, a `pep` object after `events`. It never carries a token or an assertion. iya-sts `main` puts the assertion id in `SessionIndex`, so a `session-revoked` event matches no tracked session; the demo then ends its one local session and untracks it.
 
 `.github/workflows/nightly.yml` runs the unit suite and the live script every day at 07:54 UTC (`54 7 * * *`), and on demand. Push and pull-request CI stays in `tests.yml`.
 
@@ -78,7 +78,7 @@ The demo image build copies `demo/` after compiling, and `.dockerignore` admits 
 
 The demo web app is not part of the library: it is the `iya_wsfed_demo` target (`src/demo.cpp`), built for `wsfed-demo` and the tests and never installed.
 
-`PORT` defaults to 3000. `GET /healthz` returns `200` and the body `ok` before the identity provider is dialed. Loopback realm and reply URLs follow the running port. Other hosts stay as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. The page links to `/login`, which redirects with `wa=wsignin1.0`, `wtrealm`, `wreply`, and `wctx`. The reply URL handles the POST and sign-out cleanup. `POST /logout` signs out. `GET /live-status` reports the sign-in and accepted Shared Signals events as JSON, without tokens. Demo JSON uses `file:` placeholders and omits `signals`. Do not commit `demo/generated`.
+`PORT` defaults to 3000. `GET /healthz` returns `200` and the body `ok` before the identity provider is dialed. Loopback realm and reply URLs follow the running port. Other hosts stay as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. The page links to `/login`, which redirects with `wa=wsignin1.0`, `wtrealm`, `wreply`, and `wctx`. The reply URL handles the POST and sign-out cleanup. `POST /logout` signs out. Signed in, the bar links Home, Order 42 and Attribute-protected. `GET /orders/42` and `GET /attribute-protected` are 401 without a sign-in; with a `pep` section they answer the PEP's status (200 only for a Permit, otherwise 403). `GET /live-status` reports the sign-in and accepted Shared Signals events as JSON, without tokens. `GET /pep-status` is the PEP's status as JSON, or `{"configured":false}`, for a signed-in browser; it is 401 signed out. Demo JSON uses `file:` placeholders and omits `signals`. Do not commit `demo/generated`.
 
 ```sh
 docker compose build
@@ -92,7 +92,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
   wsfed-caep metadata --config demo/wsfed.json
 ```
 
-The generated certificate's common name defaults to `wsfed-caep-nodejs relying party` plus the realm, cut at 64 characters. Key generation is the `wsfed-caep` command in the demo image.
+With no `--cn`, `wsfed-caep generate-keys` writes `CN=wsfed-caep-c demo RP`, an OU of the realm cut at 64 characters, and a URI SAN of the realm. `--cn` sets that common name and nothing else. Key generation is the `wsfed-caep` command in the demo image.
 
 `python scripts/configure_iya_sts.py` registers the demo with iya-sts and writes its listener CA trust chain where `idpCa` names it (see above); rebuild the demo image afterwards. The container `PORT` wins over the shell `PORT`. The script calls `wsfed-caep` on `PATH` for key generation and does not import a Python protocol package.
 

@@ -22,7 +22,8 @@ namespace iya::wsfed {
 namespace {
 
 const char *kStyles =
-    "body { font-family: sans-serif; margin: 2rem; } a.button, button { padding: 0.4rem 0.8rem; }";
+    "body { font-family: sans-serif; margin: 2rem; } a.button, button { padding: 0.4rem 0.8rem; }"
+    " nav a { margin-right: 1rem; } header { margin-bottom: 1rem; }";
 const char *kGifB64 = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 
 std::string gif_bytes() {
@@ -68,6 +69,67 @@ std::map<std::string, std::string> cookie_jar(const std::string &header) {
     i = semi + 1;
   }
   return out;
+}
+
+std::string html_escape(const std::string &value);
+
+bool same_name(const std::string &left, const std::string &right) {
+  if (left.size() != right.size()) return false;
+  for (size_t i = 0; i < left.size(); i++) {
+    unsigned char a = static_cast<unsigned char>(left[i]);
+    unsigned char b = static_cast<unsigned char>(right[i]);
+    if (std::tolower(a) != std::tolower(b)) return false;
+  }
+  return true;
+}
+
+std::string claim_label(const std::string &name) {
+  auto cut = name.find_last_of("/:#");
+  if (cut == std::string::npos) return name;
+  return name.substr(cut + 1);
+}
+
+std::string display_name(const RelyingParty::LoginResult &who) {
+  const char *wanted[] = {"username", "upn", "name", "preferred_username"};
+  for (const char *want : wanted) {
+    for (const auto &attr : who.attributes) {
+      if (!same_name(claim_label(attr.name), want) && !same_name(attr.friendly_name, want)) continue;
+      for (const auto &value : attr.values) {
+        if (!value.empty()) return value;
+      }
+    }
+  }
+  return who.name_id;
+}
+
+std::string account_menu(const RelyingParty::LoginResult &who) {
+  std::string raw = display_name(who);
+  std::string name = html_escape(raw);
+  std::string initial = "?";
+  for (unsigned char c : raw) {
+    if (std::isalnum(c)) {
+      initial = html_escape(std::string(1, static_cast<char>(std::toupper(c))));
+      break;
+    }
+  }
+  return "<details class=\"acct-menu\"><summary aria-label=\"Account menu\">"
+         "<span class=\"avatar\" aria-hidden=\"true\">" +
+         initial + "</span><span class=\"menu-name\" title=\"" + name + "\">" + name +
+         "</span><span class=\"caret\" aria-hidden=\"true\">&#9662;</span></summary>"
+         "<div class=\"menu\" role=\"menu\"><p class=\"menu-head\">Signed in</p>"
+         "<form method=\"post\" action=\"/logout\"><button>Sign out</button></form></div></details>";
+}
+
+std::string shell_page(const std::string &main, const RelyingParty::LoginResult *who) {
+  std::string menu = who ? account_menu(*who) : "";
+  std::string nav =
+      "<nav class=\"site-nav\" aria-label=\"Demo pages\"><a href=\"/\">Home</a>"
+      "<a href=\"/orders/42\">Order 42</a><a href=\"/attribute-protected\">Attribute-protected</a></nav>";
+  return "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+         "<title>WS-Federation</title><link rel=\"stylesheet\" href=\"/styles.css\"></head><body>"
+         "<header class=\"topbar\"><a href=\"/\">wsfed-caep demo</a>" +
+         nav + menu + "</header><main>" + main + "</main></body></html>";
 }
 
 std::string html_escape(const std::string &value) {
@@ -267,7 +329,7 @@ struct DemoApp::Impl {
       auto found = sid.empty() ? sessions.end() : sessions.find(sid);
       if (found != sessions.end()) {
         signed_in = true;
-        subject = found->second.name_id;
+        subject = display_name(found->second);
       }
     }
     Json out;
@@ -293,7 +355,62 @@ struct DemoApp::Impl {
       }
     }
     out.obj.emplace_back("events", list);
+    Json pep = pep_status_object(party.pep());
+    if (pep.type == Json::Object) out.obj.emplace_back("pep", std::move(pep));
     return json_dump(out);
+  }
+
+  bool signed_in_as(const std::string &sid, RelyingParty::LoginResult &who) {
+    std::lock_guard<std::mutex> lock(sessions_mu);
+    auto found = sid.empty() ? sessions.end() : sessions.find(sid);
+    if (found == sessions.end()) return false;
+    who = found->second;
+    return true;
+  }
+
+  DemoApp::Handled enforce(const std::string &sid, const std::string &action, const std::string &resource_type,
+                           const std::string &resource_id) {
+    DemoApp::Handled out;
+    out.headers.push_back({"content-type", "text/html; charset=utf-8"});
+    out.headers.push_back({"cache-control", "no-store"});
+    RelyingParty::LoginResult who;
+    if (!signed_in_as(sid, who)) {
+      out.status = 401;
+      out.body = shell_page("<h1>Sign in</h1><p>Sign in to continue.</p>", nullptr);
+      return out;
+    }
+    iya::pep::Access access = iya::pep::Access::Of(action, resource_type, resource_id);
+    iya::pep::Decision decision = receiver ? party.DecideSession(*receiver, sid, who, access) : party.Decide(who, access);
+    out.status = decision.HttpStatus();
+    std::string body;
+    if (decision.IsPermit()) {
+      if (resource_type == "order") {
+        std::string note;
+        if (!decision.obligations.empty()) {
+          note = "<p><small>" + itoa_i(static_cast<long long>(decision.obligations.size())) +
+                 " obligation(s) to discharge.</small></p>";
+        }
+        body = "<h1>Order " + html_escape(resource_id) + "</h1><p>The PEP permitted <code>" + html_escape(action) +
+               "</code>.</p>" + note;
+      } else {
+        body = "<h1>Allowed</h1><p class=\"notice\">The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>"
+               "<p><small>The demo application's policy permits <code>read</code> on <code>attribute-protected</code> "
+               "when your directory attribute <code>attr1</code> is <code>abc123</code>. The PEP asked iya-sts's PIP for it: "
+               "it is not in your security token.</small></p>";
+      }
+    } else if (decision.kind == iya::pep::DecisionKind::Deny) {
+      std::string reason = html_escape(decision.why);
+      if (resource_type == "order") {
+        body = "<h1>Not allowed</h1><p class=\"problem\">The PEP denied <code>" + html_escape(action) + "</code> on order " +
+               html_escape(resource_id) + ": " + reason + "</p>";
+      } else {
+        body = "<h1>Not allowed</h1><p class=\"problem\">The PEP denied it: " + reason + "</p>";
+      }
+    } else {
+      body = "<h1>No decision</h1><p class=\"problem\">The PEP could not decide: " + html_escape(decision.why) + "</p>";
+    }
+    out.body = shell_page(body, &who);
+    return out;
   }
 
   std::string pending(const std::string &value, int age) const {
@@ -314,13 +431,16 @@ DemoApp::DemoApp(DemoApp &&) noexcept = default;
 DemoApp &DemoApp::operator=(DemoApp &&) noexcept = default;
 
 void DemoApp::StartSignals(const std::string &transmitter, int poll_interval_ms, const std::string &ca_pem,
-                           const std::string &cert_pem, const std::string &key_pem) {
+                           const std::string &cert_pem, const std::string &key_pem, bool add_subjects,
+                           iya::pep::Pep *pep) {
   Impl *self = impl_.get();
   SignalsReceiver::Options options;
   options.poll_interval_ms = poll_interval_ms;
   options.tls_ca = ca_pem;
   options.tls_cert = cert_pem;
   options.tls_key = key_pem;
+  options.add_subjects = add_subjects;
+  options.pep = pep;
   auto receiver = std::make_unique<SignalsReceiver>(
       transmitter,
       [self](const std::vector<std::string> &ids, const SignalEvent &) {
@@ -440,18 +560,49 @@ DemoApp::Handled DemoApp::Handle(const std::string &method_in, const std::string
     out.body = impl_->party.Metadata();
     return out;
   }
+  if (path == "/attribute-protected") {
+    return impl_->enforce(sid, "read", "attribute-protected", "attr1");
+  }
+  if (path.compare(0, 8, "/orders/") == 0) {
+    std::string order_id = path.substr(8);
+    if (!order_id.empty() && order_id.find('/') == std::string::npos) {
+      std::string action = method == "GET" ? "read" : "write";
+      return impl_->enforce(sid, action, "order", order_id);
+    }
+  }
+  if (path == "/pep-status" && method == "GET") {
+    // For a signed-in browser only, like the page that shows it. Nothing in it
+    // is secret: counts, times, tokens naming policy versions, and the PEP
+    // key's public thumbprint.
+    RelyingParty::LoginResult viewer;
+    if (!impl_->signed_in_as(sid, viewer)) {
+      out.status = 401;
+      out.headers.push_back({"content-type", "text/plain; charset=utf-8"});
+      out.headers.push_back({"cache-control", "no-store"});
+      out.body = "sign in first";
+      return out;
+    }
+    out.headers.push_back({"content-type", "application/json"});
+    out.headers.push_back({"cache-control", "no-store"});
+    Json status = pep_status_object(impl_->party.pep());
+    if (status.type != Json::Object) {
+      status.type = Json::Object;
+      status.obj.clear();
+      status.obj.emplace_back("configured", obj_bool(false));
+    }
+    out.body = json_dump(status);
+    return out;
+  }
   if (path == "/" && method == "GET") {
-    const RelyingParty::LoginResult *who = nullptr;
-    std::lock_guard<std::mutex> lock(impl_->sessions_mu);
-    if (!sid.empty() && impl_->sessions.count(sid)) who = &impl_->sessions[sid];
+    RelyingParty::LoginResult who;
+    bool signed_in = impl_->signed_in_as(sid, who);
     std::string page = "<p><a href=\"/login\">Sign in with WS-Federation</a></p>";
-    if (who) {
-      page = "<p>Signed in as <strong>" + html_escape(who->name_id) + "</strong> by " + html_escape(who->issuer) +
+    if (signed_in) {
+      page = "<p>Signed in as <strong>" + html_escape(display_name(who)) + "</strong> by " + html_escape(who.issuer) +
              ".</p><form method=\"post\" action=\"/logout\"><button>Sign out</button></form>";
     }
     out.headers.push_back({"content-type", "text/html; charset=utf-8"});
-    out.body = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>WS-Federation</title><link rel=\"stylesheet\" href=\"/styles.css\"></head><body><main>" +
-               page + "</main></body></html>";
+    out.body = shell_page(page, signed_in ? &who : nullptr);
     return out;
   }
   if (path == "/styles.css" && method == "GET") {
@@ -583,25 +734,36 @@ int DemoMain(int argc, char **argv) {
               if (!realm.empty()) overrides.obj.emplace_back("realm", obj_string(realm));
               if (!reply.empty()) overrides.obj.emplace_back("replyUrl", obj_string(reply));
               RelyingParty party = RelyingParty::FromFile(path, json_dump(overrides));
-              bool has_key = party.config().has_private_key;
-              auto app = std::make_unique<DemoApp>(std::move(party));
               bool signals_off = raw.get("signals") && raw.get("signals")->type == Json::Bool && !raw.get("signals")->b;
               const Json *ssf = raw.get("ssf");
               std::string transmitter = ssf ? string_of(ssf->get("transmitter")) : "";
-              if (!signals_off && !transmitter.empty() && has_key) {
+              bool add_subjects = true;
+              if (ssf && ssf->has("addSubjects") && ssf->get("addSubjects") && ssf->get("addSubjects")->type != Json::Null) {
+                if (ssf->get("addSubjects")->type != Json::Bool) {
+                  throw std::runtime_error("ssf.addSubjects must be true or false");
+                }
+                add_subjects = ssf->get("addSubjects")->b;
+              }
+              std::string base = abs_path(path);
+              auto slash = base.find_last_of('/');
+              base = slash == std::string::npos ? cwd_path() : base.substr(0, slash);
+              std::string cert = party.SsfClientCertificatePem();
+              std::string key = party.SsfClientKeyPem();
+              if (cert.empty() || key.empty()) {
+                key = material_of(string_of(raw.get("privateKey")), base);
+                cert = material_of(string_of(raw.get("certificate")), base);
+              }
+              std::string ca = raw.get("idpCa") ? material_of(string_of(raw.get("idpCa")), base) : "";
+              iya::pep::Pep *pep = party.pep();
+              auto app = std::make_unique<DemoApp>(std::move(party));
+              if (!signals_off && !transmitter.empty() && !key.empty() && !cert.empty()) {
                 int interval = 5000;
                 if (ssf && ssf->get("pollIntervalMs") && ssf->get("pollIntervalMs")->type == Json::Number) {
                   double n = 0;
                   if (json_as_float(*ssf->get("pollIntervalMs"), n) && n > 0) interval = static_cast<int>(n);
                 }
-                std::string base = abs_path(path);
-                auto slash = base.find_last_of('/');
-                base = slash == std::string::npos ? cwd_path() : base.substr(0, slash);
-                std::string key = material_of(string_of(raw.get("privateKey")), base);
-                std::string cert = material_of(string_of(raw.get("certificate")), base);
-                std::string ca = raw.get("idpCa") ? material_of(string_of(raw.get("idpCa")), base) : "";
                 try {
-                  app->StartSignals(transmitter, interval, ca, cert, key);
+                  app->StartSignals(transmitter, interval, ca, cert, key, add_subjects, pep);
                 } catch (const std::exception &ex) {
                   std::printf("ssf: not started: %s\n", ex.what());
                 }
