@@ -40,7 +40,7 @@ if(IYA_WSFED_PEP)
   include(FetchContent)
   FetchContent_Declare(iya_pep
     GIT_REPOSITORY https://github.com/rcbj/iya-pep-c.git
-    GIT_TAG eb8d751db27bb3b6d5bc244e2be7f57440a73209)
+    GIT_TAG 9050f9d652d465f3ec4d49af4bf5344376c20e5a)
   set(IYA_PEP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(iya_pep)
   set(IYA_WSFED_HAS_PEP 1)
@@ -199,6 +199,27 @@ endif()
 foreach(case ${WSFED_CASES})
   add_test(NAME ${case} COMMAND wsfed_tests ${case})
   set_tests_properties(${case} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+endforeach()
+# The concurrency suite (tests/concurrency.cpp): one ctest per concurrency_* case.
+add_executable(wsfed_concurrency tests/concurrency.cpp)
+target_link_libraries(wsfed_concurrency PRIVATE iya_wsfed_demo iya_wsfed OpenSSL::Crypto Threads::Threads)
+target_include_directories(wsfed_concurrency PRIVATE include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+set(CONCURRENCY_CASES
+  concurrency_receiver_destroyed_from_its_own_handler
+  concurrency_receiver_moved_while_starting
+  concurrency_stop_waits_for_the_running_handler
+  concurrency_poll_versus_stop
+  concurrency_track_and_untrack_of_one_person
+  concurrency_c_getters_return_each_caller_its_own_answer
+  concurrency_session_index_is_shared
+  concurrency_one_response_signs_in_once
+  concurrency_demo_revocation_ends_only_its_subject
+  concurrency_demo_serves_users_in_parallel
+  concurrency_demo_idle_client_does_not_block_others
+)
+foreach(case ${CONCURRENCY_CASES})
+  add_test(NAME ${case} COMMAND wsfed_concurrency ${case})
+  set_tests_properties(${case} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 120)
 endforeach()
 add_test(NAME CppSmoke COMMAND wsfed_cpp_smoke)
 set_tests_properties(CppSmoke PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

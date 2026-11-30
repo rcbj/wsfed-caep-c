@@ -227,7 +227,15 @@ class SignalsReceiver {
   SignalsReceiver(const SignalsReceiver &) = delete;
   SignalsReceiver &operator=(const SignalsReceiver &) = delete;
 
+  // Thread safety: one receiver serves every request thread. Track, Untrack,
+  // IsTracked, SessionsByPerson, StreamId, GetSubjectsHealth, On and PollOnce
+  // may be called from any thread at once. Handlers and onEndSessions run on
+  // the poll thread (or the thread calling PollOnce): they must not block on
+  // a lock the application holds while it calls Untrack or Stop.
   void Start();
+  // Joins the poll thread: once Stop returns no handler or onEndSessions runs
+  // on it. Called from a handler on the poll thread, it returns at once and
+  // the thread ends when that handler returns.
   void Stop();
   bool PollOnce();
   void On(const std::string &event_type, HandlerFn handler);
@@ -247,7 +255,8 @@ class SignalsReceiver {
 
  private:
   struct Impl;
-  std::unique_ptr<Impl> impl_;
+  // Shared with the poll thread, which holds a reference while it runs.
+  std::shared_ptr<Impl> impl_;
 };
 
 
@@ -267,7 +276,13 @@ class HttpServer {
   using Handler = std::function<HttpResponse(const std::string &method, const std::string &target,
                                              const std::vector<std::pair<std::string, std::string>> &headers,
                                              const std::string &body)>;
+  // Serves one connection at a time.
   HttpServer(Handler handler, int *port_out);
+  // Serves up to max_concurrent connections at once, each on its own thread
+  // (the handler must then be thread-safe); further connections wait for a
+  // slot. Every connection has receive and send timeouts. Close returns once
+  // every connection in flight has been answered.
+  HttpServer(Handler handler, int *port_out, int max_concurrent);
   ~HttpServer();
   void Close();
 
