@@ -127,6 +127,42 @@ FullConfig resolve_config_json(const Json &config, const std::string &base_in) {
   }
   const Json *id = config.get("idpEntityId");
   if (id && id->type == Json::String && !id->text.empty()) out.view.idp_entity_id = id->text;
+  const Json *pep = config.get("pep");
+  if (config.has("pep") && pep && pep->type != Json::Null) {
+    if (pep->type != Json::Object) fail("config", "pep must be an object");
+    out.has_pep = true;
+    out.pep_section = *pep;
+    const Json *assertion = out.pep_section.get("assertionKey");
+    if (assertion && assertion->type == Json::String && !assertion->text.empty()) {
+      std::string value = assertion->text;
+      if (value.compare(0, 5, "file:") == 0) value = value.substr(5);
+      bool pem = value.find("-----BEGIN") != std::string::npos;
+      if (!pem && (value.empty() || value[0] != '/')) value = abs_path(join_path(base_dir, value));
+      for (auto &kv : out.pep_section.obj) {
+        if (kv.first == "assertionKey") {
+          kv.second = obj_string(value);
+          break;
+        }
+      }
+    }
+  }
+  const Json *ssf = config.get("ssf");
+  if (ssf && ssf->type == Json::Object) {
+    const Json *client_cert = ssf->get("clientCertificate");
+    const Json *client_key = ssf->get("clientKey");
+    bool cert_present = ssf->has("clientCertificate") && client_cert && client_cert->type != Json::Null;
+    bool key_present = ssf->has("clientKey") && client_key && client_key->type != Json::Null;
+    if (cert_present != key_present) {
+      fail("config", "ssf.clientCertificate and ssf.clientKey go together: give both or neither");
+    }
+    if (cert_present) {
+      if (client_cert->type != Json::String || client_key->type != Json::String) {
+        fail("config", "ssf.clientCertificate and ssf.clientKey go together: give both or neither");
+      }
+      out.ssf_client_cert_pem = material(client_cert->text, base_dir, "ssf.clientCertificate");
+      out.ssf_client_key_pem = material(client_key->text, base_dir, "ssf.clientKey");
+    }
+  }
   return out;
 }
 

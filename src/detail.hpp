@@ -52,7 +52,18 @@ struct FullConfig {
   std::string certificate_pem;
   std::shared_ptr<PKey> private_key;
   std::shared_ptr<Cert> certificate;
+  bool has_pep = false;
+  Json pep_section;
+  std::string ssf_client_cert_pem;
+  std::string ssf_client_key_pem;
 };
+
+std::shared_ptr<iya::pep::Pep> open_pep(FullConfig &config, const std::string &issuer);
+iya::pep::Decision decide_login(iya::pep::Pep *pep, const RelyingParty::LoginResult &login, const iya::pep::Access &access,
+                                const SignalsReceiver *receiver, const std::string &local_id);
+bool pep_wants_events(const iya::pep::Pep &pep);
+// A status object a page can write, or null when pep is null. No secret.
+Json pep_status_object(iya::pep::Pep *pep);
 
 FullConfig resolve_config_json(const Json &config, const std::string &base_dir);
 FullConfig read_config_file(const std::string &path, const Json *overrides);

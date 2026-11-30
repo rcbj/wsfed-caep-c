@@ -1000,17 +1000,19 @@ void TestConfigureSignalsBehavior(void) {
              "base, with_ssf, off, on, bad = sys.argv[2:]\n"
              "files = files_of(base)\n"
              "ssf = files_of(with_ssf)\n"
-             "assert any(call[\"path\"].endswith(\"/applications/add-certificate\") for call in plan_for(ssf, \"https://localhost:8081\", \"\"))\n"
-             "assert not any(call[\"path\"].endswith(\"/applications/add-certificate\") for call in plan_for(files, \"https://localhost:8081\", \"\"))\n"
+             "assert any(call[\"path\"].endswith(\"/applications/issue-tls-client-certificate\") for call in plan_for(ssf, \"https://localhost:8081\", \"\"))\n"
+             "assert not any(call[\"path\"].endswith(\"/applications/add-certificate\") for call in plan_for(ssf, \"https://localhost:8081\", \"\"))\n"
+             "assert not any(call[\"path\"].endswith(\"/applications/issue-tls-client-certificate\") for call in plan_for(files, \"https://localhost:8081\", \"\"))\n"
              "off_files = files_of(off)\n"
              "assert off_files[\"signals\"] is False\n"
              "assert off_files[\"ssf_transmitter\"] == \"https://localhost:8081\"\n"
              "assert off_files[\"realm\"] == \"http://localhost:3000/\"\n"
              "assert off_files[\"reply_url\"] == \"http://localhost:3000/wsfed\"\n"
-             "assert not any(call[\"path\"].endswith(\"/applications/add-certificate\") for call in plan_for(off_files, \"https://localhost:8081\", \"\"))\n"
+             "assert not any(call[\"path\"].endswith(\"/applications/issue-tls-client-certificate\") for call in plan_for(off_files, \"https://localhost:8081\", \"\"))\n"
              "assert not any(call[\"path\"].endswith(\"/roles/add-member\") for call in plan_for(off_files, \"https://localhost:8081\", \"\"))\n"
              "assert \"signals\" not in files_of(on)\n"
-             "assert any(call[\"path\"].endswith(\"/applications/add-certificate\") for call in plan_for(files_of(on), \"https://localhost:8081\", \"\"))\n"
+             "assert any(call[\"path\"].endswith(\"/applications/issue-tls-client-certificate\") for call in plan_for(files_of(on), \"https://localhost:8081\", \"\"))\n"
+             "assert not any(call[\"path\"].endswith(\"/applications/add-certificate\") for call in plan_for(files_of(on), \"https://localhost:8081\", \"\"))\n"
              "try:\n"
              "    files_of(bad)\n"
              "except ValueError as err:\n"
@@ -1189,8 +1191,8 @@ void TestGenerateKeysNamesTheCertificateAfterTheRealm(void) {
   X509 *cert = cert_from_pem(pem);
   char *subject = subject_rfc2253(cert);
   char *cn = common_name_of(cert);
-  const char *want = "CN=wsfed-caep-nodejs relying party http://localhost:3000/";
-  const char *cn_want = "wsfed-caep-nodejs relying party http://localhost:3000/";
+  const char *want = "CN=wsfed-caep-c demo RP,OU=http://localhost:3000/";
+  const char *cn_want = "wsfed-caep-c demo RP";
   if (strcmp(subject, want) != 0 || strcmp(cn, cn_want) != 0) dief("subject %s cn %s", subject, cn);
   X509_free(cert);
   free(subject);

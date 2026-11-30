@@ -28,7 +28,8 @@ class DemoApp {
   Handled Handle(const std::string &method, const std::string &target,
                  const std::vector<std::pair<std::string, std::string>> &headers, const std::string &body);
   void StartSignals(const std::string &transmitter, int poll_interval_ms, const std::string &ca_pem,
-                    const std::string &cert_pem, const std::string &key_pem);
+                    const std::string &cert_pem, const std::string &key_pem, bool add_subjects = true,
+                    iya::pep::Pep *pep = nullptr);
   void Listen(int port);
   int ListenEphemeral();
   void Close();

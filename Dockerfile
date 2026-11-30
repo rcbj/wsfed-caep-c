@@ -2,7 +2,7 @@
 # The demo image below does not run it.
 FROM debian:bookworm AS test
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake pkg-config libssl-dev libxml2-dev python3 ca-certificates \
+    build-essential cmake pkg-config libssl-dev libxml2-dev python3 git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
@@ -12,7 +12,7 @@ RUN sh tests/package/check.sh iya_wsfed iya_wsfed IYA_WSFED
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake pkg-config libssl-dev libxml2-dev wget ca-certificates \
+    build-essential cmake pkg-config libssl-dev libxml2-dev wget git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 # Only what the build reads, so a new trust chain in demo/ does not rebuild the binaries.

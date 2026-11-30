@@ -15,7 +15,8 @@ const char *kUsage =
     "      A new RSA key and a self-signed certificate, written where the configuration's privateKey and\n"
     "      certificate point (or to --key and --cert). Refuses to replace existing files without --force.\n"
     "      The key decrypts encrypted assertions and can authenticate the Shared Signals receiver (mutual\n"
-    "      TLS); WS-Federation itself signs nothing. The common name defaults to one naming the realm.\n"
+    "      TLS); WS-Federation itself signs nothing. With no --cn the certificate is CN=wsfed-caep-c demo RP,\n"
+    "      OU the realm, and a URI SAN of the realm. --cn sets that name and nothing else.\n"
     "\n"
     "  wsfed-caep metadata --config <wsfed.json> [--out <file>]\n"
     "      This relying party's federation metadata, from the configuration (and its certificate, when it\n"
@@ -62,6 +63,7 @@ int CliMain(int argc, char **argv) {
       std::string key = opt["key"];
       std::string cert = opt["cert"];
       std::string common = opt["cn"];
+      std::string realm_for_cert;
       if (!opt["config"].empty()) {
         std::string raw = read_file(opt["config"]);
         if (raw.empty() && !file_exists(opt["config"])) {
@@ -88,9 +90,7 @@ int CliMain(int argc, char **argv) {
             !parsed.get("certificate")->text.empty()) {
           cert = at(parsed.get("certificate")->text, "certificate");
         }
-        if (common.empty() && parsed.get("realm") && parsed.get("realm")->type == Json::String && !parsed.get("realm")->text.empty()) {
-          common = clip_runes("wsfed-caep-nodejs relying party " + parsed.get("realm")->text, 64);
-        }
+        if (parsed.get("realm") && parsed.get("realm")->type == Json::String) realm_for_cert = parsed.get("realm")->text;
       }
       if (key.empty() || cert.empty()) {
         std::cerr << "generate-keys needs --config, or --key and --cert\n\n" << kUsage << "\n";
@@ -98,7 +98,8 @@ int CliMain(int argc, char **argv) {
       }
       key = abs_path(key);
       cert = abs_path(cert);
-      if (common.empty()) common = "wsfed-caep-nodejs relying party";
+      bool named = common.empty() && !realm_for_cert.empty();
+      if (common.empty()) common = "wsfed-caep-c demo RP";
       if (opt["force"] != "true" && (file_exists(key) || file_exists(cert))) {
         std::string which = file_exists(key) ? key : cert;
         std::cerr << which << " already exists; pass --force to replace the key pair.\n"
@@ -129,7 +130,8 @@ int CliMain(int argc, char **argv) {
           return 1;
         }
       }
-      KeyPairPem pair = CreateSelfSignedKeyPair(common, days, bits);
+      KeyPairPem pair = named ? create_named_key("wsfed-caep-c demo RP", clip_runes(realm_for_cert, 64), realm_for_cert, days, bits)
+                              : CreateSelfSignedKeyPair(common, days, bits);
       write_file_mode(key, pair.private_key_pem, 0600);
       write_file_mode(cert, pair.certificate_pem, 0644);
       std::cout << "Wrote the private key  " << key << " (mode 600)\n";
