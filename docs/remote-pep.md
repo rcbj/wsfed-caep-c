@@ -1,6 +1,6 @@
 # Using the iya-sts Remote PEP
 
-This library can ask iya-sts's authorization policy whether a signed-in person (the `HandleReply` result) may do something to a resource in your application, through an embedded **Remote PEP** (Policy Enforcement Point). The PEP itself is [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at commit `479688ba2a9214b7c39061937ea948a60eb00170` (`iya::pep`, header `iya/pep.hpp`). This library builds it from your configuration, turns a WS-Federation sign-in into the PEP's subject, and hands it policy-change events from its Shared Signals stream. The design is [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206).
+This library can ask iya-sts's authorization policy whether a signed-in person (the `HandleReply` result) may do something to a resource in your application, through an embedded **Remote PEP** (Policy Enforcement Point). The PEP itself is [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at commit `1d6a8a2875267c1f3df0e2bca970963ca261f9c6` (`iya::pep`, header `iya/pep.hpp`). This library builds it from your configuration, turns a WS-Federation sign-in into the PEP's subject, and hands it policy-change events from its Shared Signals stream. The design is [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206).
 
 The PEP is part of the build unless CMake is given `-DIYA_WSFED_PEP=OFF` (see *Build*). It is off unless `wsfed.json` has a `pep` object. A section that names no `mode` is `local`.
 
@@ -344,6 +344,6 @@ Run it again, for example with `--pep central` to switch modes: the account and 
 
 ## See also
 
-- [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at `479688ba2a9214b7c39061937ea948a60eb00170`: the library's own API. `PemThumbprint` is the RFC 7638 thumbprint this relying party calls.
+- [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at `1d6a8a2875267c1f3df0e2bca970963ca261f9c6`: the library's own API. `PemThumbprint` is the RFC 7638 thumbprint this relying party calls.
 - iya-sts's [Remote PEP page](https://rcbj.github.io/iya-sts/v1.2.0/remote-pep.html), *An embedded PEP's application*: the service's side of the binding, registration and the scoped pull.
 - iya-sts's [CAEP events page](https://rcbj.github.io/iya-sts/v1.2.0/caep-events.html): the `pep-policies-changed` event.
