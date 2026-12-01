@@ -95,6 +95,8 @@ The demo image build copies `demo/` after compiling, and `.dockerignore` admits 
 
 ## Demo
 
+The signed-in home page has three tabs: **Identity**, **CAEP & RISC events** (**Request verification event**), and **Policy enforcement** (four panes: Decisions, Cached policy, The PEP, and Control plane). [docs/remote-pep.md](docs/remote-pep.md) describes them.
+
 The demo web app is not part of the library: it is the `iya_wsfed_demo` target (`src/demo.cpp`), built for `wsfed-demo` and the tests and never installed.
 
 `PORT` defaults to 3000. `GET /healthz` returns `200` and the body `ok` before the identity provider is dialed. Loopback realm and reply URLs follow the running port. Other hosts stay as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. The page links to `/login`, which redirects with `wa=wsignin1.0`, `wtrealm`, `wreply`, and `wctx`. The reply URL handles the POST and sign-out cleanup. `POST /logout` signs out. Signed in, the bar links Home, Order 42 and Attribute-protected. `GET /orders/42` and `GET /attribute-protected` are 401 without a sign-in; with a `pep` section they answer the PEP's status (200 only for a Permit, otherwise 403). `GET /live-status` reports the sign-in and accepted Shared Signals events as JSON, without tokens. `GET /pep-status` is the PEP's status as JSON, or `{"configured":false}`, for a signed-in browser; it is 401 signed out. Demo JSON uses `file:` placeholders and omits `signals`. Do not commit `demo/generated`.
