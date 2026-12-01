@@ -1292,6 +1292,9 @@ void TestSignInCleanupAndLogout(void) {
   iya_http_response *home = http_must("GET", home_url, "", "", sid_cookie);
   if (!contains(iya_http_body(home), "Signed in as <strong>alice-1234</strong>") || !contains(iya_http_body(home), "https://idp.test"))
     die(iya_http_body(home));
+  if (!contains(iya_http_body(home), "role=\"tablist\"") || !contains(iya_http_body(home), ">Identity<") ||
+      !contains(iya_http_body(home), "CAEP &amp; RISC events") || !contains(iya_http_body(home), ">Policy enforcement<"))
+    die(iya_http_body(home));
   iya_http_response_free(home);
   char *clean_url = aprintf("%s/wsfed?wa=wsignoutcleanup1.0", base);
   iya_http_response *cleanup = http_must("GET", clean_url, "", "", sid_cookie);

@@ -252,6 +252,11 @@ class SignalsReceiver {
   std::vector<std::string> SessionsByPerson(const std::string &person) const;
   std::string StreamId() const;
   SubjectsHealth GetSubjectsHealth() const;
+  // Asks the transmitter for a verification event (SSF 1.0 section 8.1.4).
+  // state, when not empty, is echoed in the event. Throws when the transmitter
+  // publishes no verification_endpoint, when there is no stream yet, or when
+  // the answer is other than 200 or 204.
+  void Verify(const std::string &state);
 
  private:
   struct Impl;

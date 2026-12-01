@@ -25,7 +25,13 @@ namespace {
 
 const char *kStyles =
     "body { font-family: sans-serif; margin: 2rem; } a.button, button { padding: 0.4rem 0.8rem; }"
-    " nav a { margin-right: 1rem; } header { margin-bottom: 1rem; }";
+    " nav a { margin-right: 1rem; } header { margin-bottom: 1rem; }"
+    " .page-tabs { display: flex; gap: 0.25rem; border-bottom: 1px solid #d9dcdf; margin: 1rem 0; }"
+    " .page-tab { padding: 0.5rem 0.9rem; text-decoration: none; border: 1px solid transparent; border-bottom: none;"
+    " border-radius: 6px 6px 0 0; margin-bottom: -1px; }"
+    " .page-tab[aria-selected=\"true\"] { font-weight: 600; }"
+    " .page-tab .count:not(:empty) { display: inline-block; min-width: 1.4em; padding: 0 0.35em; margin-left: 0.25em;"
+    " border-radius: 999px; background: #2a5db0; color: #fff; font-size: 0.75rem; text-align: center; }";
 // Requests served at once; more wait for a slot. Each connection has the
 // library's receive and send timeouts, so a slow client holds a slot for at
 // most that long.
@@ -167,6 +173,63 @@ std::string path_of(const std::string &target) {
   std::string path = q == std::string::npos ? target : target.substr(0, q);
   if (path.empty()) return "/";
   return path;
+}
+
+std::string query_of(const std::string &target) {
+  auto q = target.find('?');
+  return q == std::string::npos ? std::string() : target.substr(q + 1);
+}
+
+std::string query_value(const std::string &query, const std::string &key) {
+  size_t i = 0;
+  while (i < query.size()) {
+    auto amp = query.find('&', i);
+    std::string pair = query.substr(i, amp == std::string::npos ? std::string::npos : amp - i);
+    auto eq = pair.find('=');
+    std::string name = eq == std::string::npos ? pair : pair.substr(0, eq);
+    std::string value = eq == std::string::npos ? std::string() : pair.substr(eq + 1);
+    if (name == key) return value;
+    if (amp == std::string::npos) break;
+    i = amp + 1;
+  }
+  return {};
+}
+
+std::string page_tab(const std::string &query) {
+  std::string tab = query_value(query, "tab");
+  if (tab == "events" || tab == "pep") return tab;
+  return "identity";
+}
+
+std::string section_tabs(const std::string &active, size_t count) {
+  auto link = [&](const std::string &id, const std::string &label) {
+    std::string selected = id == active ? "true" : "false";
+    return "<a class=\"page-tab\" role=\"tab\" href=\"/?tab=" + id + "\" aria-selected=\"" + selected + "\">" + label + "</a>";
+  };
+  std::string shown = count == 0 ? std::string() : std::to_string(count);
+  std::string events = "CAEP &amp; RISC events <span class=\"count\" id=\"signal-count\">" + shown + "</span>";
+  return "<nav class=\"page-tabs\" role=\"tablist\" aria-label=\"Sections\">" + link("identity", "Identity") +
+         link("events", events) + link("pep", "Policy enforcement") + "</nav>";
+}
+
+std::string json_text(const Json &value) {
+  if (value.type == Json::String || value.type == Json::Number) return value.text;
+  if (value.type == Json::Bool) return value.b ? "true" : "false";
+  return {};
+}
+
+std::string policy_rows(const Json &status) {
+  static const char *keys[] = {"name",        "mode",           "application", "registered", "running",
+                               "holdsPolicy", "policyCount",    "syncToken",   "eventStream", "eventsReceived",
+                               "decisions",   "allowed",        "refused",     "denied",      "unavailable",
+                               "lastError"};
+  std::string rows;
+  for (const char *key : keys) {
+    const Json *value = status.get(key);
+    if (!value || value->type == Json::Null) continue;
+    rows += "<tr><th>" + html_escape(key) + "</th><td>" + html_escape(json_text(*value)) + "</td></tr>";
+  }
+  return rows;
 }
 
 std::string token_url(size_t n) {
@@ -391,6 +454,47 @@ struct DemoApp::Impl {
     std::string mark = secure.empty() ? "; Secure" : secure;
     return "wsfed_pending=" + value + "; Path=" + reply_path + "; HttpOnly; SameSite=None" + mark + "; Max-Age=" + itoa_i(age);
   }
+
+  std::string events_panel(const std::string &verify) {
+    std::vector<std::pair<std::string, std::string>> copy;
+    std::string state;
+    {
+      std::lock_guard<std::mutex> lock(live_mu);
+      copy = events;
+      state = receiver_state;
+    }
+    std::string notice;
+    if (verify == "sent") {
+      notice = "<p class=\"notice\">A verification event was requested; it appears below when the transmitter sends it.</p>";
+    } else if (verify == "refused") {
+      notice = "<p class=\"problem\">The transmitter refused the verification request.</p>";
+    }
+    std::string items;
+    for (auto it = copy.rbegin(); it != copy.rend(); ++it) {
+      items += "<li class=\"log-item\"><p>" + html_escape(it->first) + "</p>";
+      if (!it->second.empty()) items += "<p><small>jti " + html_escape(it->second) + "</small></p>";
+      items += "</li>";
+    }
+    if (items.empty()) items = "<li class=\"empty\">No CAEP or RISC event yet.</li>";
+    return notice + "<p><small>Shared Signals: " + html_escape(state) + "</small></p>" +
+           "<form method=\"post\" action=\"/signals/verify\"><button type=\"submit\">Request verification event</button></form>" +
+           "<ul class=\"log\" id=\"log\">" + items + "</ul>";
+  }
+
+  std::string policy_panel() {
+#if IYA_WSFED_PEP
+    Json status = pep_status_object(party.pep());
+    if (status.type == Json::Object && !status.obj.empty()) {
+      return "<h2>Policy enforcement</h2><table class=\"facts\">" + policy_rows(status) + "</table>";
+    }
+#endif
+    return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+  }
+
+  size_t event_count() {
+    std::lock_guard<std::mutex> lock(live_mu);
+    return events.size();
+  }
 };
 
 DemoApp::DemoApp(RelyingParty party) : impl_(std::make_unique<Impl>(std::move(party))) {}
@@ -549,6 +653,32 @@ DemoApp::Handled DemoApp::Handle(const std::string &method_in, const std::string
       return impl_->enforce(sid, action, "order", order_id);
     }
   }
+  if (path == "/signals/verify" && method == "POST") {
+    RelyingParty::LoginResult viewer;
+    if (!impl_->signed_in_as(sid, viewer)) {
+      out.status = 303;
+      out.headers.push_back({"location", "/"});
+      out.headers.push_back({"cache-control", "no-store"});
+      return out;
+    }
+    std::string outcome = "refused";
+    if (impl_->receiver) {
+      try {
+        impl_->receiver->Verify(token_url(8));
+        try {
+          impl_->receiver->PollOnce();
+        } catch (const std::exception &) {
+        }
+        outcome = "sent";
+      } catch (const std::exception &ex) {
+        std::fprintf(stderr, "ssf: verification request refused: %s\n", ex.what());
+      }
+    }
+    out.status = 303;
+    out.headers.push_back({"location", "/?tab=events&verify=" + outcome});
+    out.headers.push_back({"cache-control", "no-store"});
+    return out;
+  }
   if (path == "/pep-status" && method == "GET") {
     // For a signed-in browser only, like the page that shows it. Nothing in it
     // is secret: counts, times, tokens naming policy versions, and the PEP
@@ -581,8 +711,17 @@ DemoApp::Handled DemoApp::Handle(const std::string &method_in, const std::string
     bool signed_in = impl_->signed_in_as(sid, who);
     std::string page = "<p><a href=\"/login\">Sign in with WS-Federation</a></p>";
     if (signed_in) {
-      page = "<p>Signed in as <strong>" + html_escape(display_name(who)) + "</strong> by " + html_escape(who.issuer) +
-             ".</p><form method=\"post\" action=\"/logout\"><button>Sign out</button></form>";
+      std::string query = query_of(target);
+      std::string tab = page_tab(query);
+      std::string panel;
+      if (tab == "events") panel = impl_->events_panel(query_value(query, "verify"));
+      else if (tab == "pep") panel = impl_->policy_panel();
+      else {
+        panel = "<p>Signed in as <strong>" + html_escape(display_name(who)) + "</strong> by " + html_escape(who.issuer) +
+                ".</p>";
+      }
+      page = section_tabs(tab, impl_->event_count()) + "<div role=\"tabpanel\" id=\"panel\" data-tab=\"" + tab + "\">" +
+             panel + "</div><form method=\"post\" action=\"/logout\"><button>Sign out</button></form>";
     }
     out.headers.push_back({"content-type", "text/html; charset=utf-8"});
     out.body = shell_page(page, signed_in ? &who : nullptr);

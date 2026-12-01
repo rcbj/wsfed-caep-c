@@ -640,6 +640,25 @@ struct SignalsReceiver::Impl {
     return http_send(method, url, headers, sent, has_tls ? &tls : nullptr, "ssf");
   }
 
+  // The same verification request the other receivers make. Not a new protocol.
+  void verify(const std::string &state) {
+    std::string endpoint;
+    std::string stream_id;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      endpoint = string_of(config.get("verification_endpoint"));
+      stream_id = string_of(stream.get("stream_id"));
+    }
+    if (endpoint.empty()) fail("ssf", "the transmitter publishes no verification_endpoint");
+    if (stream_id.empty()) fail("ssf", "the receiver has no stream yet");
+    Json body = j_obj();
+    j_put(body, "stream_id", j_string(stream_id));
+    if (!state.empty()) j_put(body, "state", j_string(state));
+    HttpResult answer = call("POST", endpoint, &body);
+    if (answer.status != 200 && answer.status != 204)
+      fail("ssf", "verification answered " + itoa_i(answer.status));
+  }
+
   Json parse_body(const std::string &body) {
     if (body.empty()) return Json();
     try {
@@ -1257,6 +1276,11 @@ SignalsReceiver::SubjectsHealth SignalsReceiver::GetSubjectsHealth() const {
 std::string SignalsReceiver::StreamId() const {
   std::lock_guard<std::mutex> lock(impl_->mu);
   return string_of(impl_->stream.get("stream_id"));
+}
+
+void SignalsReceiver::Verify(const std::string &state) {
+  if (!impl_) fail("ssf", "receiver is null");
+  impl_->verify(state);
 }
 
 }  // namespace iya::wsfed
