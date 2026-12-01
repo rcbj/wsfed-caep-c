@@ -9,7 +9,9 @@
 #include <openssl/rand.h>
 
 #include <cctype>
+#include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -212,24 +214,138 @@ std::string section_tabs(const std::string &active, size_t count) {
          link("events", events) + link("pep", "Policy enforcement") + "</nav>";
 }
 
-std::string json_text(const Json &value) {
-  if (value.type == Json::String || value.type == Json::Number) return value.text;
-  if (value.type == Json::Bool) return value.b ? "true" : "false";
-  return {};
+std::string dash() { return "\u2014"; }
+
+std::string format_millis(uint64_t ms, bool ago) {
+  uint64_t s = ms / 1000;
+  if (s == 0) return ago ? "just now" : "now";
+  std::string text;
+  if (s < 120) text = std::to_string(s) + " s";
+  else if (s < 7200) text = std::to_string(s / 60) + " min " + std::to_string(s % 60) + " s";
+  else text = std::to_string(s / 3600) + " h " + std::to_string((s % 3600) / 60) + " min";
+  return ago ? text + " ago" : "in " + text;
 }
 
-std::string policy_rows(const Json &status) {
-  static const char *keys[] = {"name",        "mode",           "application", "registered", "running",
-                               "holdsPolicy", "policyCount",    "syncToken",   "eventStream", "eventsReceived",
-                               "decisions",   "allowed",        "refused",     "denied",      "unavailable",
-                               "lastError"};
-  std::string rows;
-  for (const char *key : keys) {
-    const Json *value = status.get(key);
-    if (!value || value->type == Json::Null) continue;
-    rows += "<tr><th>" + html_escape(key) + "</th><td>" + html_escape(json_text(*value)) + "</td></tr>";
+std::string format_micros(uint64_t micros) {
+  if (micros >= 1000) {
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%.1f ms", static_cast<double>(micros) / 1000.0);
+    return buf;
   }
-  return rows;
+  return std::to_string(micros) + " \u00b5s";
+}
+
+bool as_u64(const Json *v, uint64_t &out) {
+  if (v == nullptr || v->type != Json::Number || v->text.empty() || v->text[0] == '-') return false;
+  char *end = nullptr;
+  errno = 0;
+  unsigned long long n = std::strtoull(v->text.c_str(), &end, 10);
+  if (end == v->text.c_str() || *end != '\0' || errno == ERANGE) return false;
+  out = static_cast<uint64_t>(n);
+  return true;
+}
+
+const Json *pick(const Json &status, const char *primary, const char *fallback = nullptr) {
+  const Json *v = status.get(primary);
+  if (v != nullptr && v->type != Json::Null) return v;
+  if (fallback == nullptr) return v;
+  const Json *w = status.get(fallback);
+  if (w != nullptr && w->type != Json::Null) return w;
+  return v != nullptr ? v : w;
+}
+
+std::string show(const Json *v) {
+  if (v == nullptr || v->type == Json::Null) return dash();
+  if (v->type == Json::Bool) return v->b ? "yes" : "no";
+  if (v->type == Json::String || v->type == Json::Number) return v->text.empty() ? dash() : v->text;
+  return dash();
+}
+
+std::string show_key(const Json &status, const char *key) { return show(pick(status, key)); }
+
+std::string raw_string(const Json *v) {
+  if (v == nullptr || v->type != Json::String) return {};
+  return v->text;
+}
+
+std::string ago(const Json &status, const char *ms_key, const char *plain, bool past) {
+  uint64_t n = 0;
+  if (!as_u64(pick(status, ms_key, plain), n)) return dash();
+  return format_millis(n, past);
+}
+
+std::string micros_of(const Json &status, const char *key) {
+  uint64_t n = 0;
+  if (!as_u64(pick(status, key), n)) return dash();
+  return format_micros(n);
+}
+
+std::string pep_row(const std::string &label, const std::string &value) {
+  return "<tr><th>" + html_escape(label) + "</th><td>" + html_escape(value) + "</td></tr>";
+}
+
+std::string pep_pane(const char *id, const char *title, const std::string &rows) {
+  return std::string("<details class=\"card pane\" id=\"") + id + "\" open><summary><h2>" + html_escape(title) +
+         "</h2></summary><table class=\"facts\">" + rows + "</table></details>";
+}
+
+// Denied is the refused counter alone. Unavailable is its own row.
+std::string policy_panes(const Json &status) {
+  bool local = raw_string(pick(status, "mode")) == "local";
+  std::string decisions;
+  decisions += pep_row("Decisions", show_key(status, "decisions"));
+  decisions += pep_row("Allowed", show_key(status, "allowed"));
+  decisions += pep_row("Denied", show_key(status, "refused"));
+  decisions += pep_row("Unavailable (no decision; refused)", show_key(status, "unavailable"));
+  decisions += pep_row("Stopped by an obligation", show_key(status, "undischargeable"));
+  decisions += pep_row("Mean time per decision", micros_of(status, "meanDecisionMicros"));
+  decisions += pep_row("Slowest decision", micros_of(status, "maxDecisionMicros"));
+  if (!local) {
+    decisions += pep_row("Permit cache", show_key(status, "permitCacheEntries") + " held, " + show_key(status, "permitCacheHits") +
+                                            " answered from it");
+  }
+  std::string policy;
+  policy += pep_row("Policies held", local ? show_key(status, "policyCount") : "\u2014 (central mode: iya-sts decides)");
+  policy += pep_row("Last policy update", ago(status, "sincePolicyUpdateMs", "sincePolicyUpdate", true));
+  policy += pep_row("Last pull (changed or not)", ago(status, "sinceLastPullMs", "sinceLastPull", true));
+  policy += pep_row("Next scheduled pull", ago(status, "untilNextPullMs", "untilNextPull", false));
+  policy += pep_row("Pulls", show_key(status, "pulls") + " (" + show_key(status, "pullsChanged") + " brought changes, " +
+                                 show_key(status, "pullFailures") + " failed)");
+  policy += pep_row("Policy-change events", show_key(status, "eventsReceived") + " acted on, " + show_key(status, "eventsIgnored") +
+                                               " for another PEP; last " + ago(status, "sinceLastEventMs", "sinceLastEvent", true));
+  policy += pep_row("Catalogue claims sent", show_key(status, "catalogueSubjectProperties"));
+  if (local) policy += pep_row("Policy set version", show_key(status, "syncToken"));
+  policy += pep_row("Catalogue version", show_key(status, "catalogueToken"));
+  std::string up = ago(status, "uptimeMs", "uptime", false);
+  if (up.compare(0, 3, "in ") == 0) up.erase(0, 3);
+  std::string pep;
+  pep += pep_row("Name", show_key(status, "name"));
+  pep += pep_row("Mode", show_key(status, "mode"));
+  pep += pep_row("Application", show_key(status, "application"));
+  pep += pep_row("iya-sts", show_key(status, "pdpUrl"));
+  pep += pep_row("Registered", show_key(status, "registered"));
+  pep += pep_row("Running", show_key(status, "running") + " (up " + up + ")");
+  pep += pep_row("Policy-change events on the stream", show_key(status, "eventStream"));
+  pep += pep_row("Protocol version", show_key(status, "protocolVersion"));
+  pep += pep_row("Key thumbprint", show_key(status, "keyThumbprint"));
+  std::string control;
+  control += pep_row("Heartbeats", show_key(status, "heartbeats") + " (" + show_key(status, "heartbeatFailures") + " failed)");
+  control += pep_row("Last heartbeat", ago(status, "sinceLastHeartbeatMs", "sinceLastHeartbeat", true));
+  control += pep_row("Next heartbeat", ago(status, "untilNextHeartbeatMs", "untilNextHeartbeat", false));
+  control += pep_row("Registrations", show_key(status, "registrations"));
+  control += pep_row("Decision records", show_key(status, "recordsQueued") + " queued, " + show_key(status, "recordsShipped") +
+                                            " sent, " + show_key(status, "recordsDropped") + " dropped");
+  std::string out = "<h2>Policy enforcement</h2>";
+  std::string err = raw_string(pick(status, "lastError"));
+  if (!err.empty()) {
+    out += "<details class=\"card pane\" id=\"pep-problems\" open><summary><h2>Problems</h2></summary><p class=\"problem\">" +
+           html_escape(err) + "</p></details>";
+  }
+  out += pep_pane("pep-decisions", "Decisions", decisions);
+  out += pep_pane("pep-cached-policy", "Cached policy", policy);
+  out += pep_pane("pep-the-pep", "The PEP", pep);
+  out += pep_pane("pep-control-plane", "Control plane", control);
+  return out;
 }
 
 std::string token_url(size_t n) {
@@ -485,7 +601,7 @@ struct DemoApp::Impl {
 #if IYA_WSFED_PEP
     Json status = pep_status_object(party.pep());
     if (status.type == Json::Object && !status.obj.empty()) {
-      return "<h2>Policy enforcement</h2><table class=\"facts\">" + policy_rows(status) + "</table>";
+      return policy_panes(status);
     }
 #endif
     return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
