@@ -11,6 +11,13 @@
 #include <vector>
 
 namespace iya::wsfed {
+#if IYA_WSFED_PEP
+using DemoPep = iya::pep::Pep;
+#else
+// Never defined: a build without the PEP has none to hand the receiver.
+struct DemoPep;
+#endif
+
 class DemoApp {
  public:
   explicit DemoApp(RelyingParty party);
@@ -28,7 +35,8 @@ class DemoApp {
   Handled Handle(const std::string &method, const std::string &target,
                  const std::vector<std::pair<std::string, std::string>> &headers, const std::string &body);
   void StartSignals(const std::string &transmitter, int poll_interval_ms, const std::string &ca_pem,
-                    const std::string &cert_pem, const std::string &key_pem);
+                    const std::string &cert_pem, const std::string &key_pem, bool add_subjects = true,
+                    DemoPep *pep = nullptr);
   void Listen(int port);
   int ListenEphemeral();
   void Close();

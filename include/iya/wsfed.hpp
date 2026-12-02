@@ -3,6 +3,12 @@
 
 #pragma once
 
+#include "iya/wsfed_build.h"
+
+#if IYA_WSFED_PEP
+#include "iya/pep.hpp"
+#endif
+
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -79,6 +85,8 @@ struct JwsVerified {
 
 JwsVerified VerifyCompactJws(const std::string &token, const std::string &keys_json);
 
+class SignalsReceiver;
+
 class RelyingParty {
  public:
   struct LoginRequest {
@@ -115,6 +123,9 @@ class RelyingParty {
     std::string assertion_id;
     std::int64_t not_on_or_after_ms = 0;
     std::int64_t authn_instant_ms = 0;
+    // The assertion's SessionNotOnOrAfter, when the identity provider sent one.
+    // Absent is not an ended session. Distinct from the bearer confirmation above.
+    std::optional<std::int64_t> session_not_on_or_after_ms;
     std::vector<Attribute> attributes;
   };
 
@@ -138,12 +149,30 @@ class RelyingParty {
   std::string PassiveEndpoint() const;
   std::vector<std::string> TokenTypesOffered() const;
   int SigningCertificateCount() const;
+  const std::string &SsfClientCertificatePem() const;
+  const std::string &SsfClientKeyPem() const;
+#if IYA_WSFED_PEP
+  // The embedded PEP, or null when the configuration has no pep section.
+  // The party owns it and stops it.
+  iya::pep::Pep *pep() const;
+  // 200 only for a Permit. No pep section is Unavailable (403). Never throws.
+  iya::pep::Decision Decide(const LoginResult &login, const iya::pep::Access &access) const;
+  // Denies an ended or untracked sign-in without asking. Otherwise Decide.
+  iya::pep::Decision DecideSession(const SignalsReceiver &receiver, const std::string &local_id,
+                                   const LoginResult &login, const iya::pep::Access &access) const;
+#endif
 
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
   explicit RelyingParty(std::unique_ptr<Impl> impl);
 };
+
+// The PEP subject for a validated sign-in. The id is the name claim, else
+// the NameID. nameidentifier is never the id.
+#if IYA_WSFED_PEP
+iya::pep::Subject SubjectOfLogin(const RelyingParty::LoginResult &login);
+#endif
 
 struct SignalEvent {
   std::string type;
@@ -167,6 +196,26 @@ class SignalsReceiver {
     std::string tls_cert;
     std::string tls_key;
     std::function<void(const std::string &level, const std::string &message)> log;
+    // Add Subject at sign-in and Remove Subject when that person's last
+    // sign-in ends. A refusal is recorded and never fails the sign-in.
+    bool add_subjects = true;
+#if IYA_WSFED_PEP
+    // Non-owning. Events and the application subject are asked only when
+    // this PEP wants them (local mode, or a central Permit cache).
+    iya::pep::Pep *pep = nullptr;
+#endif
+  };
+  // What the Add Subject and Remove Subject calls have done since the
+  // receiver was made. A call is never retried: refused counts 4xx answers
+  // (a 403 is expected when the person's session at the transmitter is
+  // already gone), failed counts transport errors and 5xx. SSF 1.0 section
+  // 9.1: a 2xx does not promise events.
+  struct SubjectsHealth {
+    uint64_t added = 0;
+    uint64_t removed = 0;
+    uint64_t refused = 0;
+    uint64_t failed = 0;
+    std::string last_error;
   };
   using EndFn = std::function<void(const std::vector<std::string> &ids, const SignalEvent &event)>;
   using HandlerFn = std::function<void(const SignalEvent &event)>;
@@ -178,19 +227,41 @@ class SignalsReceiver {
   SignalsReceiver(const SignalsReceiver &) = delete;
   SignalsReceiver &operator=(const SignalsReceiver &) = delete;
 
+  // Thread safety: one receiver serves every request thread. Track, Untrack,
+  // IsTracked, SessionsByPerson, StreamId, GetSubjectsHealth, On and PollOnce
+  // may be called from any thread at once. Handlers and onEndSessions run on
+  // the poll thread (or the thread calling PollOnce): they must not block on
+  // a lock the application holds while it calls Untrack or Stop.
   void Start();
+  // Joins the poll thread: once Stop returns no handler or onEndSessions runs
+  // on it. Called from a handler on the poll thread, it returns at once and
+  // the thread ends when that handler returns.
   void Stop();
   bool PollOnce();
   void On(const std::string &event_type, HandlerFn handler);
   void Track(const std::string &local_id, const std::string &name_id, const std::string &name_id_format,
              const std::string &session_index, const std::string &subject_value, const std::string &email);
+  // As Track, with the time the session ends (Unix milliseconds; 0 is never,
+  // as the other overload). An expired session is no longer tracked. Expiry
+  // does not remove the subject at the transmitter.
+  void Track(const std::string &local_id, const std::string &name_id, const std::string &name_id_format,
+             const std::string &session_index, const std::string &subject_value, const std::string &email,
+             int64_t expires_at_ms);
   void Untrack(const std::string &local_id);
+  bool IsTracked(const std::string &local_id) const;
   std::vector<std::string> SessionsByPerson(const std::string &person) const;
   std::string StreamId() const;
+  SubjectsHealth GetSubjectsHealth() const;
+  // Asks the transmitter for a verification event (SSF 1.0 section 8.1.4).
+  // state, when not empty, is echoed in the event. Throws when the transmitter
+  // publishes no verification_endpoint, when there is no stream yet, or when
+  // the answer is other than 200 or 204.
+  void Verify(const std::string &state);
 
  private:
   struct Impl;
-  std::unique_ptr<Impl> impl_;
+  // Shared with the poll thread, which holds a reference while it runs.
+  std::shared_ptr<Impl> impl_;
 };
 
 
@@ -210,7 +281,13 @@ class HttpServer {
   using Handler = std::function<HttpResponse(const std::string &method, const std::string &target,
                                              const std::vector<std::pair<std::string, std::string>> &headers,
                                              const std::string &body)>;
+  // Serves one connection at a time.
   HttpServer(Handler handler, int *port_out);
+  // Serves up to max_concurrent connections at once, each on its own thread
+  // (the handler must then be thread-safe); further connections wait for a
+  // slot. Every connection has receive and send timeouts. Close returns once
+  // every connection in flight has been answered.
+  HttpServer(Handler handler, int *port_out, int max_concurrent);
   ~HttpServer();
   void Close();
 

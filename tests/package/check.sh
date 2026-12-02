@@ -8,17 +8,21 @@
 #
 #   sh tests/package/check.sh <package> <library file stem> <option prefix> [suite build dir]
 #
+# CHECK_CMAKE_ARGS, when set, is passed to the shared build (for example
+# -DIYA_WSFED_PEP=OFF, so both installs are of a build without the PEP).
+#
 # It installs that static build, builds and installs the library alone as a
 # shared library (tests and programs off), checks what each install holds, and
 # builds and runs tests/package (the C++ smoke test, linked through
 # find_package(<package>)) against each.
 set -eu
+rm -rf /tmp/pkg-static /tmp/pkg-shared /tmp/build-shared /tmp/consumer-static /tmp/consumer-shared
 pkg=$1 stem=$2 opt=$3 suite=${4:-build}
 version=$(tr -d '[:space:]' < VERSION)
 
 cmake --install "$suite" --prefix /tmp/pkg-static >/dev/null
 cmake -S . -B /tmp/build-shared -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
-  -D"${opt}_BUILD_TESTS=OFF" -D"${opt}_BUILD_PROGRAMS=OFF" >/dev/null
+  -D"${opt}_BUILD_TESTS=OFF" -D"${opt}_BUILD_PROGRAMS=OFF" ${CHECK_CMAKE_ARGS:-} >/dev/null
 cmake --build /tmp/build-shared >/dev/null
 cmake --install /tmp/build-shared --prefix /tmp/pkg-shared >/dev/null
 

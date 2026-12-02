@@ -30,6 +30,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -138,7 +139,9 @@ typedef struct TlsServer {
   int publish;  // answer GET /tls/server-certificate
   char *chain_pem;
   char *metadata;
-  volatile int stop;
+  // Written by the test thread, read by the server thread: an atomic, not
+  // volatile, which orders nothing (ThreadSanitizer reported the race).
+  atomic_int stop;
   pthread_t thread;
 } TlsServer;
 
@@ -183,7 +186,7 @@ static void serve_one(TlsServer *s, int fd) {
 
 static void *serve_loop(void *arg) {
   TlsServer *s = arg;
-  while (!s->stop) {
+  while (!atomic_load(&s->stop)) {
     struct pollfd pfd = {s->fd, POLLIN, 0};
     if (poll(&pfd, 1, 100) <= 0) continue;
     int fd = accept(s->fd, NULL, NULL);
@@ -220,7 +223,7 @@ static TlsServer *tls_serve(Chain *c, int publish, const char *metadata) {
 }
 
 static void tls_close(TlsServer *s) {
-  s->stop = 1;
+  atomic_store(&s->stop, 1);
   pthread_join(s->thread, NULL);
   close(s->fd);
   SSL_CTX_free(s->ctx);

@@ -37,11 +37,16 @@ struct Cert {
 std::shared_ptr<PKey> load_private_key(const std::string &pem);
 std::shared_ptr<Cert> load_certificate(const std::string &pem);
 bool key_matches(const PKey &key, const Cert &cert);
+// Why cert_pem and key_pem are not a TLS client identity (any key type), or "".
+std::string client_identity_problem(const std::string &cert_pem, const std::string &key_pem);
 std::string cert_pem(X509 *cert);
 std::string private_pem(EVP_PKEY *key);
 std::string cert_common_name(X509 *cert);
 
 KeyPairPem create_self_signed(const std::string &common_name, int days, int bits);
+// CN, then an optional OU and a URI SAN. create_self_signed is CN only.
+KeyPairPem create_named_key(const std::string &common_name, const std::string &organizational_unit,
+                            const std::string &san_uri, int days, int bits);
 
 std::vector<unsigned char> sha256_bytes(const std::string &data);
 std::vector<unsigned char> sha384_bytes(const std::string &data);

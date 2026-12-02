@@ -20,6 +20,10 @@ else()
 endif()
 option(IYA_WSFED_BUILD_TESTS "Build the tests" ${IYA_WSFED_TOP_LEVEL})
 option(IYA_WSFED_BUILD_PROGRAMS "Build the demo and the command-line programs" ${IYA_WSFED_TOP_LEVEL})
+# The embedded iya-sts PEP (iya-pep-c), as the Rust library's optional `pep`
+# feature. Off builds the library without iya-pep-c, and a configuration with
+# a pep section is then refused at load.
+option(IYA_WSFED_PEP "Build the embedded iya-sts PEP (fetches iya-pep-c at a pinned commit)" ON)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -27,6 +31,25 @@ include(CMakePackageConfigHelpers)
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 find_package(LibXml2 REQUIRED)
+
+# The embedded PEP is iya-pep, fetched at this commit (never a branch), and only
+# with IYA_WSFED_PEP. Its own suite stays off. iya-pep installs itself (its
+# library, headers and its iya_pep CMake package); this package's config finds
+# it with find_dependency(iya_pep).
+if(IYA_WSFED_PEP)
+  include(FetchContent)
+  FetchContent_Declare(iya_pep
+    GIT_REPOSITORY https://github.com/rcbj/iya-pep-c.git
+    GIT_TAG 1d6a8a2875267c1f3df0e2bca970963ca261f9c6)
+  set(IYA_PEP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(iya_pep)
+  set(IYA_WSFED_HAS_PEP 1)
+else()
+  set(IYA_WSFED_HAS_PEP 0)
+endif()
+# iya/wsfed_build.h says whether this build has the PEP, so a consumer's
+# view of the C++ header matches the library it links.
+configure_file(cmake/wsfed_build.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/iya/wsfed_build.h @ONLY)
 
 # Static or shared as BUILD_SHARED_LIBS says (static when it is unset).
 add_library(iya_wsfed
@@ -43,11 +66,18 @@ add_library(iya_wsfed
   src/cli.cpp
   src/c_api.cpp)
 add_library(iya::wsfed ALIAS iya_wsfed)
+if(IYA_WSFED_PEP)
+  target_sources(iya_wsfed PRIVATE src/pep_wire.cpp)
+endif()
 target_include_directories(iya_wsfed
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+         $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>
          $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(iya_wsfed PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads LibXml2::LibXml2)
+if(IYA_WSFED_PEP)
+  target_link_libraries(iya_wsfed PUBLIC iya::pep)
+endif()
 # The C++ headers need C++17; a consumer gets that from the target.
 target_compile_features(iya_wsfed PUBLIC cxx_std_17)
 set_target_properties(iya_wsfed PROPERTIES
@@ -55,7 +85,12 @@ set_target_properties(iya_wsfed PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   VERSION ${PROJECT_VERSION}
   # 0.x: every minor version may break the ABI.
-  SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR})
+  SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
+  # libiya_pep is installed beside this library. Debian's DT_RUNPATH on a
+  # consumer does not apply to a dependency of a dependency, so this library
+  # has to name its own directory. BUILD_RPATH stays CMake's, so ctest finds
+  # iya-pep under the FetchContent build tree.
+  INSTALL_RPATH "$ORIGIN")
 
 # The library, its public headers (include/ holds nothing else), and a CMake package:
 #   find_package(iya_wsfed REQUIRED)
@@ -66,6 +101,7 @@ install(TARGETS iya_wsfed EXPORT iya_wsfedTargets
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/generated/iya/wsfed_build.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/iya)
 install(EXPORT iya_wsfedTargets NAMESPACE iya:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/iya_wsfed)
 configure_package_config_file(cmake/iya_wsfedConfig.cmake.in
   ${CMAKE_CURRENT_BINARY_DIR}/iya_wsfedConfig.cmake
@@ -93,6 +129,7 @@ if(IYA_WSFED_BUILD_TESTS)
 add_executable(wsfed_tests tests/harness.c tests/suite.c tests/cases.c tests/trust.c)
 target_link_libraries(wsfed_tests PRIVATE iya_wsfed_demo iya_wsfed OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 target_include_directories(wsfed_tests PRIVATE include)
+target_compile_definitions(wsfed_tests PRIVATE IYA_WSFED_PEP_BUILT=${IYA_WSFED_HAS_PEP})
 add_executable(wsfed_cpp_smoke tests/cpp_smoke.cpp)
 target_link_libraries(wsfed_cpp_smoke PRIVATE iya_wsfed)
 target_include_directories(wsfed_cpp_smoke PRIVATE include)
@@ -144,11 +181,58 @@ set(WSFED_CASES
   TestIdpCaChainIsTheTrustStore
   TestHostNameIsChecked
   TestConfigureWritesTheWholeChain
+  TestGenerateKeysTakesARealmAPublicUrlAndKeepsTheNameWithCn
+  TestSsfClientIdentityIsAPairAndBlankIsAbsent
+  TestSubjectsHealthCountsAddAndRemove
+  TestAnExpiredSessionIsNotTracked
+  TestCApiDecideWithoutAPepIsUnavailable
+  TestCApiReceiverOptions
 )
+if(IYA_WSFED_PEP)
+  list(APPEND WSFED_CASES
+    TestCApiDecidePermitAndDenyFromAStub
+    TestCApiDecideSessionDeniesAnUntrackedSession
+    TestCApiPepStatus)
+else()
+  list(APPEND WSFED_CASES TestAPepSectionIsRefusedWithoutThePep)
+endif()
 foreach(case ${WSFED_CASES})
   add_test(NAME ${case} COMMAND wsfed_tests ${case})
   set_tests_properties(${case} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endforeach()
+# The concurrency suite (tests/concurrency.cpp): one ctest per concurrency_* case.
+add_executable(wsfed_concurrency tests/concurrency.cpp)
+target_link_libraries(wsfed_concurrency PRIVATE iya_wsfed_demo iya_wsfed OpenSSL::Crypto Threads::Threads)
+target_include_directories(wsfed_concurrency PRIVATE include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+set(CONCURRENCY_CASES
+  concurrency_receiver_destroyed_from_its_own_handler
+  concurrency_receiver_moved_while_starting
+  concurrency_stop_waits_for_the_running_handler
+  concurrency_poll_versus_stop
+  concurrency_track_and_untrack_of_one_person
+  concurrency_c_getters_return_each_caller_its_own_answer
+  concurrency_session_index_is_shared
+  concurrency_one_response_signs_in_once
+  concurrency_demo_revocation_ends_only_its_subject
+  concurrency_demo_serves_users_in_parallel
+  concurrency_demo_idle_client_does_not_block_others
+)
+foreach(case ${CONCURRENCY_CASES})
+  add_test(NAME ${case} COMMAND wsfed_concurrency ${case})
+  set_tests_properties(${case} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 120)
+endforeach()
 add_test(NAME CppSmoke COMMAND wsfed_cpp_smoke)
 set_tests_properties(CppSmoke PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+if(IYA_WSFED_PEP)
+add_executable(wsfed_pep_tests tests/pep_tests.cpp)
+target_link_libraries(wsfed_pep_tests PRIVATE iya_wsfed_demo iya_wsfed OpenSSL::Crypto)
+target_include_directories(wsfed_pep_tests PRIVATE include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_test(NAME PepSuite COMMAND wsfed_pep_tests)
+set_tests_properties(PepSuite PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 60)
+add_executable(wsfed_demo_flow_tests tests/demo_flow.cpp)
+target_link_libraries(wsfed_demo_flow_tests PRIVATE iya_wsfed_demo iya_wsfed OpenSSL::Crypto Threads::Threads)
+target_include_directories(wsfed_demo_flow_tests PRIVATE include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_test(NAME demo_flow_matches_the_policy COMMAND wsfed_demo_flow_tests)
+set_tests_properties(demo_flow_matches_the_policy PROPERTIES TIMEOUT 120)
+endif()
 endif()

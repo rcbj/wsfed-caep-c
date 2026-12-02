@@ -19,9 +19,11 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <system_error>
 #include <thread>
 
 namespace iya::wsfed {
@@ -549,10 +551,18 @@ struct HttpServer::Impl {
   int listen_fd = -1;
   std::atomic<bool> stop{false};
   std::thread thread;
+  int max_concurrent = 1;
+  // Connections being served on worker threads, at most max_concurrent.
+  std::mutex mu;
+  std::condition_variable cv;
+  int active = 0;
 };
 
-HttpServer::HttpServer(Handler handler, int *port_out) : impl_(std::make_unique<Impl>()) {
+HttpServer::HttpServer(Handler handler, int *port_out) : HttpServer(std::move(handler), port_out, 1) {}
+
+HttpServer::HttpServer(Handler handler, int *port_out, int max_concurrent) : impl_(std::make_unique<Impl>()) {
   impl_->handler = std::move(handler);
+  impl_->max_concurrent = max_concurrent > 1 ? max_concurrent : 1;
   impl_->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (impl_->listen_fd < 0) fail("ssf", "the test server could not listen");
   int yes = 1;
@@ -571,8 +581,10 @@ HttpServer::HttpServer(Handler handler, int *port_out) : impl_(std::make_unique<
   if (port_out) *port_out = ntohs(addr.sin_port);
   if (listen(impl_->listen_fd, 64) != 0) fail("ssf", "the test server could not listen");
   int lfd = impl_->listen_fd;
-  impl_->thread = std::thread([this, lfd] {
-    while (!impl_->stop.load()) {
+  // The threads hold Impl, never this object; Close waits for all of them.
+  Impl *impl = impl_.get();
+  impl_->thread = std::thread([impl, lfd] {
+    while (!impl->stop.load()) {
       pollfd pfd{};
       pfd.fd = lfd;
       pfd.events = POLLIN;
@@ -580,7 +592,30 @@ HttpServer::HttpServer(Handler handler, int *port_out) : impl_(std::make_unique<
       if (pr <= 0) continue;
       int fd = accept(lfd, nullptr, nullptr);
       if (fd < 0) continue;
-      serve_client(fd, impl_->handler);
+      if (impl->max_concurrent <= 1) {
+        serve_client(fd, impl->handler);
+        continue;
+      }
+      {
+        std::unique_lock<std::mutex> lock(impl->mu);
+        impl->cv.wait(lock, [&] { return impl->active < impl->max_concurrent || impl->stop.load(); });
+        impl->active++;
+      }
+      try {
+        std::thread([impl, fd] {
+          serve_client(fd, impl->handler);
+          std::lock_guard<std::mutex> lock(impl->mu);
+          impl->active--;
+          impl->cv.notify_all();
+        }).detach();
+      } catch (const std::system_error &) {
+        // No thread to be had: serve this one here.
+        {
+          std::lock_guard<std::mutex> lock(impl->mu);
+          impl->active--;
+        }
+        serve_client(fd, impl->handler);
+      }
     }
   });
 }
@@ -589,13 +624,21 @@ HttpServer::~HttpServer() { Close(); }
 
 void HttpServer::Close() {
   if (!impl_) return;
-  impl_->stop.store(true);
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->stop.store(true);
+  }
+  impl_->cv.notify_all();
   if (impl_->listen_fd >= 0) {
     shutdown(impl_->listen_fd, SHUT_RDWR);
     close(impl_->listen_fd);
     impl_->listen_fd = -1;
   }
   if (impl_->thread.joinable()) impl_->thread.join();
+  // Every connection in flight finishes (each has the receive and send
+  // timeouts) before the handler it calls can go away.
+  std::unique_lock<std::mutex> lock(impl_->mu);
+  impl_->cv.wait(lock, [&] { return impl_->active == 0; });
 }
 
 }  // namespace iya::wsfed

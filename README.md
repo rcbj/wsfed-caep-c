@@ -4,7 +4,7 @@ Server-side WS-Federation 1.2 passive relying party for C and C++. One implement
 
 The library accepts SAML 2.0 bearer assertions, reads identity-provider federation metadata, writes relying-party metadata, verifies XML signatures, decrypts encrypted assertions, and remembers assertion ids so a bearer token cannot be replayed. A Shared Signals poll receiver for CAEP and RISC is included. The relying party does not start that receiver.
 
-Version 0.1.2. License: MIT. `develop` and `main` are the same commit when this tree is published.
+Version 0.1.3. License: MIT. `develop` and `main` are the same commit when this tree is published.
 
 ## Call surfaces
 
@@ -34,7 +34,11 @@ A C function logs once with `fprintf(stderr, ...)` and returns an error. The C++
 
 ## Configuration
 
-JSON keys: `realm`, `replyUrl`, `idpMetadata`, `privateKey`, `certificate`, `idpCa`, `idpEntityId`, `clockSkewSeconds`, `wantAssertionsEncrypted`, `allowUnsolicited`, `requestTokenType`, `signals`, `ssf`. `file:` and `env:` prefixes are accepted. The default subject attribute is `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier`.
+JSON keys: `realm`, `replyUrl`, `idpMetadata`, `privateKey`, `certificate`, `idpCa`, `idpEntityId`, `clockSkewSeconds`, `wantAssertionsEncrypted`, `allowUnsolicited`, `requestTokenType`, `signals`, `ssf`, `pep`. `file:` and `env:` prefixes are accepted. The default subject attribute is `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier`. A `pep` section turns on the embedded iya-sts remote PEP ([docs/remote-pep.md](docs/remote-pep.md)); without it every decision is unavailable.
+
+**The PEP is optional (`-DIYA_WSFED_PEP`, default `ON`).** With it on, CMake fetches [iya-pep-c](https://github.com/rcbj/iya-pep-c) pinned at commit `1d6a8a2875267c1f3df0e2bca970963ca261f9c6` (never a branch) and links `iya::pep`. `-DIYA_WSFED_PEP=OFF` builds the library without iya-pep-c, and a configuration with a `pep` section is then refused at load with `pep is configured, and this build has no embedded PEP (build with -DIYA_WSFED_PEP=ON)`. The installed header `iya/wsfed_build.h` defines `IYA_WSFED_PEP` as 1 or 0, so a consumer sees the C++ PEP members (`RelyingParty::pep()`, `Decide`, `DecideSession`, `SignalsReceiver::Options::pep`) only when the library has them; `iya_wsfed_has_pep()` answers the same in C. The Conan option is `pep` (default `True`). The test and demo images build with it on, and the test image also builds and tests it off.
+
+`ssf.clientCertificate` and `ssf.clientKey` are the receiver's own TLS client identity. A blank string is absent, the two go together, and they must be a certificate and its key (any key type); otherwise the load fails with `ssf.clientCertificate and ssf.clientKey are not a TLS client identity: ...`.
 
 Sign-in uses `wa=wsignin1.0`, `wtrealm`, `wreply`, and `wctx`.
 
@@ -50,7 +54,22 @@ Signatures use exclusive canonicalization `http://www.w3.org/2001/10/xml-exc-c14
 docker build --target test .
 ```
 
-The suite runs in the `test` stage. It does not run on `docker build .`.
+The suite runs in the `test` stage. It does not run on `docker build .`. The stage then builds the suite again with ThreadSanitizer and runs it through `tests/tsan.sh`, which skips TSan out loud where the kernel's ASLR entropy (`vm.mmap_rnd_bits` 32) stops a TSan binary starting; CI lowers it to 28 and passes `--build-arg TSAN=required`, so CI never skips. Locally, `docker run --rm --security-opt seccomp=unconfined <test image> sh -c 'TSAN=required sh tests/tsan.sh build-tsan'` runs it. The `concurrency_*` tests (`tests/concurrency.cpp`) are the concurrency suite: several users at once, one-time values, the shared session index, the Shared Signals receiver's lifetime, and the demo.
+
+## Thread safety
+
+A web application serves many request threads; this is what each object allows.
+
+- **`RelyingParty` (C: `iya_wsfed_party`)**: one per application, shared by every request thread after it is made. `Login`, `HandleReply`, `Logout`, `IsSignOutCleanup`, `Metadata`, `Decide` and `DecideSession` may run at once. The assertion-id replay cache is checked and recorded in one step: the same response posted twice at once signs in exactly once.
+- **A sign-in in progress is bound to the browser that started it.** `Login`'s request id goes in that browser's own cookie (the demo signs it), and `HandleReply` accepts a response only for the ids that browser presents. Keep it per browser, never in a process-wide "current request".
+- **`SignalsReceiver` (C: `iya_wsfed_receiver`)**: one per application, shared. `Track`, `Untrack`, `IsTracked`, `SessionsByPerson`, `StreamId`, `GetSubjectsHealth`, `On` and `PollOnce` may be called from any thread at once. Track and Untrack of one person are serialized, so the Add and Remove Subject calls reach the transmitter in the order the sessions changed.
+- **Handlers and `onEndSessions` run on the receiver's poll thread** (or the thread calling `PollOnce`). They must not block, and must not wait for a lock the application holds while it calls `Untrack` or `Stop`: that is a deadlock. `Stop` joins the poll thread, so once it returns no handler runs; a handler that calls `Stop` (or destroys the receiver) returns at once and the thread ends when the handler does.
+- **C getters.** `iya_wsfed_receiver_person_id` and `iya_wsfed_receiver_stream_id` return a copy the caller frees with `iya_wsfed_string_free`; nothing they return points into the receiver. `iya_wsfed_receiver_person_count` and `person_id` each look afresh, so between the two a session can come or go (`person_id` is then NULL past the end) but the answer is never another person's session. The other `const char *` getters point into an object that does not change after it is made (`iya_wsfed_party`, `iya_wsfed_login`, `iya_wsfed_keypair`, an HTTP response) and live as long as it; strings returned as `char *` are freed with `iya_wsfed_string_free`.
+- **`iya_wsfed_login`, `LoginResult`**: one browser's sign-in. Keep it in that browser's session; it is not shared.
+- **`HttpServer`**: the two-argument constructor serves one connection at a time; `HttpServer(handler, &port, max_concurrent)` serves up to that many at once, each with receive and send timeouts, and then the handler must be thread-safe.
+- **Sessions are this application's.** WS-Federation issues no refresh token, so there is no refresh to single-flight; a shared session store only needs its own lock, and ending a session must remove it from that store and `Untrack` it.
+
+The demo serves up to 32 requests at once, keeps each browser's sign-in under its own signed cookie, and ends, on a session-revoked event, only the sessions whose person (or email) the event names; it shows every accepted event on `/live-status` to every signed-in browser.
 
 ## Live iya-sts test and the nightly suite
 
@@ -58,9 +77,9 @@ The suite runs in the `test` stage. It does not run on `docker build .`.
 python3 scripts/live_iya_sts.py
 ```
 
-The script starts the latest `main` of iya-sts in a container (memory mode, no persistence, no clustering), registers the demo with it, signs in through the demo, emits CAEP `credential-change` and then `session-revoked`, and requires the demo's `GET /live-status` to show both, the second one with the local session ended. It prints JSON ending in `"ok": true`. `IYA_STS_URL` uses an iya-sts that is already running (and does not stop it), `IYA_STS_IMAGE` starts a fresh container from that image, and otherwise iya-sts `main` is cloned and built. `LIVE_STS_PORT` (default 18529) and `LIVE_DEMO_PORT` (default 18629) are the host ports. The library and the demo build and run only in containers; the script needs the host's `python3` (standard library) and Docker.
+The script starts the latest `main` of iya-sts in a container (memory mode, no persistence, no clustering), registers the demo with it, signs in through the demo, emits CAEP `credential-change` and then `session-revoked`, and requires the demo's `GET /live-status` to show both, the second one with the local session ended. It prints JSON ending in `"ok": true`. `IYA_STS_URL` uses an iya-sts that is already running (and does not stop it), `IYA_STS_IMAGE` starts a fresh container from that image, and otherwise iya-sts `main` is cloned and built. `LIVE_STS_PORT` (default 18529) and `LIVE_DEMO_PORT` (default 18629) are the host ports. The library and the demo build and run only in containers; the script needs the host's `python3` (standard library) and Docker. `--pep` (or `LIVE_PEP=1`) registers a central PEP, checks `GET /orders/42` and `GET /attribute-protected`, then restarts the demo in local mode and checks the same pages, including a policy change carried by `pep-policies-changed`. The printed JSON then also has `pep.central` and `pep.local`.
 
-`GET /live-status` answers `{"signedIn", "subject", "receiver", "events": [{"type", "jti"}]}` and never a token or an assertion. iya-sts `main` puts the assertion id in `SessionIndex`, so a `session-revoked` event matches no tracked session; the demo then ends its one local session and untracks it.
+`GET /live-status` answers `{"signedIn", "subject", "receiver", "events": [{"type", "jti"}]}` and, when a `pep` section is configured, a `pep` object after `events`. It never carries a token or an assertion. iya-sts `main` puts the assertion id in `SessionIndex`, so a `session-revoked` event matches no tracked session; the demo then ends its one local session and untracks it.
 
 `.github/workflows/nightly.yml` runs the unit suite and the live script every day at 07:54 UTC (`54 7 * * *`), and on demand. Push and pull-request CI stays in `tests.yml`.
 
@@ -76,9 +95,11 @@ The demo image build copies `demo/` after compiling, and `.dockerignore` admits 
 
 ## Demo
 
+The signed-in home page has three tabs: **Identity**, **CAEP & RISC events** (**Request verification event**), and **Policy enforcement** (four panes: Decisions, Cached policy, The PEP, and Control plane). [docs/remote-pep.md](docs/remote-pep.md) describes them.
+
 The demo web app is not part of the library: it is the `iya_wsfed_demo` target (`src/demo.cpp`), built for `wsfed-demo` and the tests and never installed.
 
-`PORT` defaults to 3000. `GET /healthz` returns `200` and the body `ok` before the identity provider is dialed. Loopback realm and reply URLs follow the running port. Other hosts stay as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. The page links to `/login`, which redirects with `wa=wsignin1.0`, `wtrealm`, `wreply`, and `wctx`. The reply URL handles the POST and sign-out cleanup. `POST /logout` signs out. `GET /live-status` reports the sign-in and accepted Shared Signals events as JSON, without tokens. Demo JSON uses `file:` placeholders and omits `signals`. Do not commit `demo/generated`.
+`PORT` defaults to 3000. `GET /healthz` returns `200` and the body `ok` before the identity provider is dialed. Loopback realm and reply URLs follow the running port. Other hosts stay as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. The page links to `/login`, which redirects with `wa=wsignin1.0`, `wtrealm`, `wreply`, and `wctx`. The reply URL handles the POST and sign-out cleanup. `POST /logout` signs out. Signed in, the bar links Home, Order 42 and Attribute-protected. `GET /orders/42` and `GET /attribute-protected` are 401 without a sign-in; with a `pep` section they answer the PEP's status (200 only for a Permit, otherwise 403). `GET /live-status` reports the sign-in and accepted Shared Signals events as JSON, without tokens. `GET /pep-status` is the PEP's status as JSON, or `{"configured":false}`, for a signed-in browser; it is 401 signed out. Demo JSON uses `file:` placeholders and omits `signals`. Do not commit `demo/generated`.
 
 ```sh
 docker compose build
@@ -92,7 +113,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
   wsfed-caep metadata --config demo/wsfed.json
 ```
 
-The generated certificate's common name defaults to `wsfed-caep-nodejs relying party` plus the realm, cut at 64 characters. Key generation is the `wsfed-caep` command in the demo image.
+`wsfed-caep generate-keys` writes `CN=wsfed-caep-c demo RP` (or `--cn`), an OU of the realm cut at 64 characters, and a URI SAN of the realm; `--cn` changes only the common name. The realm is `--realm`, else the configuration's `realm` moved as the demo moves it: `--public-url` (or `PUBLIC_URL`) replaces its origin, else `PORT` replaces a loopback port. Key generation is the `wsfed-caep` command in the demo image.
 
 `python scripts/configure_iya_sts.py` registers the demo with iya-sts and writes its listener CA trust chain where `idpCa` names it (see above); rebuild the demo image afterwards. The container `PORT` wins over the shell `PORT`. The script calls `wsfed-caep` on `PATH` for key generation and does not import a Python protocol package.
 

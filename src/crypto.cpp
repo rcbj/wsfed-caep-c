@@ -46,6 +46,31 @@ std::vector<unsigned char> bn_bytes(const BIGNUM *bn) {
 
 }  // namespace
 
+std::string client_identity_problem(const std::string &cert_pem, const std::string &key_pem) {
+  BIO *cbio = BIO_new_mem_buf(cert_pem.data(), static_cast<int>(cert_pem.size()));
+  X509 *cert = cbio ? PEM_read_bio_X509(cbio, nullptr, nullptr, nullptr) : nullptr;
+  if (cbio) BIO_free(cbio);
+  if (!cert) {
+    ERR_clear_error();
+    return "the certificate holds no CERTIFICATE block";
+  }
+  BIO *kbio = BIO_new_mem_buf(key_pem.data(), static_cast<int>(key_pem.size()));
+  // An encrypted key is refused rather than prompted for.
+  EVP_PKEY *key = kbio ? PEM_read_bio_PrivateKey(kbio, nullptr, [](char *, int, int, void *) { return 0; }, nullptr)
+                       : nullptr;
+  if (kbio) BIO_free(kbio);
+  if (!key) {
+    ERR_clear_error();
+    X509_free(cert);
+    return "the key is not a readable unencrypted private key";
+  }
+  bool matches = X509_check_private_key(cert, key) == 1;
+  ERR_clear_error();
+  EVP_PKEY_free(key);
+  X509_free(cert);
+  return matches ? "" : "the certificate is not for the key";
+}
+
 std::shared_ptr<PKey> load_private_key(const std::string &pem) {
   if (pem.find("-----BEGIN ") == std::string::npos) {
     fail("config", "the private key or certificate cannot be read: not a PEM");
@@ -123,7 +148,8 @@ std::string cert_common_name(X509 *cert) {
   return out;
 }
 
-KeyPairPem create_self_signed(const std::string &common_name, int days, int bits) {
+KeyPairPem create_named_key(const std::string &common_name, const std::string &organizational_unit,
+                            const std::string &san_uri, int days, int bits) {
   if (days <= 0) days = 1095;
   if (bits == 0) bits = 3072;
   EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
@@ -160,6 +186,12 @@ KeyPairPem create_self_signed(const std::string &common_name, int days, int bits
 
   X509_set_pubkey(cert, pkey);
   X509_NAME *name = X509_get_subject_name(cert);
+  // OU before CN: RFC 2253 prints the name in reverse, so the subject reads CN=…,OU=….
+  if (!organizational_unit.empty()) {
+    X509_NAME_add_entry_by_txt(name, "OU", MBSTRING_UTF8,
+                               reinterpret_cast<const unsigned char *>(organizational_unit.data()),
+                               static_cast<int>(organizational_unit.size()), -1, 0);
+  }
   X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_UTF8, reinterpret_cast<const unsigned char *>(common_name.data()),
                              static_cast<int>(common_name.size()), -1, 0);
   X509_set_issuer_name(cert, name);
@@ -201,6 +233,20 @@ KeyPairPem create_self_signed(const std::string &common_name, int days, int bits
     X509_add_ext(cert, ku, -1);
     X509_EXTENSION_free(ku);
   }
+  if (!san_uri.empty()) {
+    GENERAL_NAMES *names = sk_GENERAL_NAME_new_null();
+    GENERAL_NAME *gn = GENERAL_NAME_new();
+    ASN1_IA5STRING *ia5 = ASN1_IA5STRING_new();
+    ASN1_STRING_set(ia5, san_uri.data(), static_cast<int>(san_uri.size()));
+    GENERAL_NAME_set0_value(gn, GEN_URI, ia5);
+    sk_GENERAL_NAME_push(names, gn);
+    X509_EXTENSION *san = X509V3_EXT_i2d(NID_subject_alt_name, 0, names);
+    if (san) {
+      X509_add_ext(cert, san, -1);
+      X509_EXTENSION_free(san);
+    }
+    sk_GENERAL_NAME_pop_free(names, GENERAL_NAME_free);
+  }
 
   if (X509_sign(cert, pkey, EVP_sha256()) == 0) {
     X509_free(cert);
@@ -214,6 +260,10 @@ KeyPairPem create_self_signed(const std::string &common_name, int days, int bits
   X509_free(cert);
   EVP_PKEY_free(pkey);
   return pair;
+}
+
+KeyPairPem create_self_signed(const std::string &common_name, int days, int bits) {
+  return create_named_key(common_name, "", "", days, bits);
 }
 
 static std::vector<unsigned char> hash_data(const EVP_MD *md, const std::string &data) {

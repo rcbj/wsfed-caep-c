@@ -4,10 +4,12 @@
 #include "detail.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <functional>
+#include <optional>
 #include <thread>
 
 namespace iya::wsfed {
@@ -130,6 +132,66 @@ struct Session {
   std::string person;
   std::string email;
   std::string idp_session;
+  // When the session ends, in Unix milliseconds; 0 is never. An expired
+  // session is not tracked: IsTracked answers false and the lookups drop it.
+  int64_t expires_at_ms = 0;
+  bool expired(int64_t now) const { return expires_at_ms > 0 && expires_at_ms <= now; }
+  // The Add/Remove Subject a session stands for: the person, else the email,
+  // else none. Track and Untrack of one subject are serialized on this key.
+  std::string subject_key() const {
+    if (!person.empty()) return "p:" + person;
+    if (!email.empty()) return "e:" + lower_copy(email);
+    return "";
+  }
+};
+
+// One lock per subject key. Track and Untrack hold the subject's lock across
+// the index change and the Add or Remove Subject call that change implies, so
+// for one subject the calls reach the transmitter in the order the index
+// changed. Without it, the last session's Untrack could decide "remove", a
+// concurrent Track of a new session for the same person could add and call
+// Add Subject, and the late Remove Subject would leave a tracked person
+// unsubscribed. Different subjects never wait on each other.
+class SubjectLocks {
+  struct Entry {
+    std::mutex mu;
+    int users = 0;
+  };
+
+ public:
+  class Held {
+   public:
+    Held(SubjectLocks &owner, std::string key) : owner_(owner), key_(std::move(key)) {
+      if (key_.empty()) return;
+      std::shared_ptr<Entry> entry;
+      {
+        std::lock_guard<std::mutex> lock(owner_.mu_);
+        auto &slot = owner_.entries_[key_];
+        if (!slot) slot = std::make_shared<Entry>();
+        slot->users++;
+        entry = slot;
+      }
+      entry->mu.lock();
+      entry_ = std::move(entry);
+    }
+    ~Held() {
+      if (!entry_) return;
+      entry_->mu.unlock();
+      std::lock_guard<std::mutex> lock(owner_.mu_);
+      if (--entry_->users == 0) owner_.entries_.erase(key_);
+    }
+    Held(const Held &) = delete;
+    Held &operator=(const Held &) = delete;
+
+   private:
+    SubjectLocks &owner_;
+    std::string key_;
+    std::shared_ptr<Entry> entry_;
+  };
+
+ private:
+  std::mutex mu_;
+  std::map<std::string, std::shared_ptr<Entry>> entries_;
 };
 
 class SessionIndex {
@@ -137,7 +199,13 @@ class SessionIndex {
   void add(Session session) {
     std::lock_guard<std::mutex> lock(mu_);
     if (static_cast<int>(sessions_.size()) >= max_ && !sessions_.count(session.local_id)) {
-      if (!sessions_.empty()) sessions_.erase(sessions_.begin());
+      // Expired sessions go first; only then the oldest key.
+      int64_t now = now_ms();
+      for (auto it = sessions_.begin(); it != sessions_.end();) {
+        if (it->second.expired(now)) it = sessions_.erase(it);
+        else ++it;
+      }
+      while (static_cast<int>(sessions_.size()) >= max_ && !sessions_.empty()) sessions_.erase(sessions_.begin());
     }
     if (!session.email.empty()) session.email = lower_copy(session.email);
     sessions_[session.local_id] = std::move(session);
@@ -149,6 +217,11 @@ class SessionIndex {
   std::vector<std::string> find(const std::function<bool(const Session &)> &match) {
     std::lock_guard<std::mutex> lock(mu_);
     std::vector<std::string> out;
+    int64_t now = now_ms();
+    for (auto it = sessions_.begin(); it != sessions_.end();) {
+      if (it->second.expired(now)) it = sessions_.erase(it);
+      else ++it;
+    }
     for (const auto &kv : sessions_) {
       if (match(kv.second)) out.push_back(kv.first);
     }
@@ -163,6 +236,26 @@ class SessionIndex {
   }
   std::vector<std::string> by_idp(const std::string &idp) {
     return find([&](const Session &s) { return s.idp_session == idp; });
+  }
+  bool contains(const std::string &id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto found = sessions_.find(id);
+    return found != sessions_.end() && !found->second.expired(now_ms());
+  }
+  std::optional<Session> get(const std::string &id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto found = sessions_.find(id);
+    if (found == sessions_.end()) return std::nullopt;
+    return found->second;
+  }
+  // Removes and returns id's session only while its subject key is still key.
+  std::optional<Session> take_if(const std::string &id, const std::string &key) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto found = sessions_.find(id);
+    if (found == sessions_.end() || found->second.subject_key() != key) return std::nullopt;
+    Session session = std::move(found->second);
+    sessions_.erase(found);
+    return session;
   }
 
  private:
@@ -370,11 +463,22 @@ struct SignalsReceiver::Impl {
   std::vector<std::string> events_requested;
   std::vector<std::string> end_on;
   SessionIndex index;
+  SubjectLocks subject_locks;
   std::string subject_attribute;
   std::string description;
   int poll_interval_ms = 5000;
   int max_events = 50;
   std::function<void(const std::string &, const std::string &)> log;
+  bool add_subjects = true;
+  std::mutex health_mu;
+  SignalsReceiver::SubjectsHealth health;
+#if IYA_WSFED_PEP
+  // Non-owning. Set only when the PEP wants policy events on this stream.
+  iya::pep::Pep *pep = nullptr;
+  // requested or excluded, once start knows. A failed poll reports down and
+  // leaves this so the next good poll says it again.
+  std::optional<iya::pep::EventStream> pep_stream;
+#endif
   std::mutex mu;
   Json config;
   Json stream;
@@ -386,16 +490,142 @@ struct SignalsReceiver::Impl {
   std::map<std::string, std::vector<HandlerFn>> handlers;
   std::shared_ptr<Flight> inflight;
   std::mutex poll_mu;
+  // Start and Stop, one at a time. Holds the poll thread.
+  std::mutex life_mu;
   std::thread thread;
+  // The poll thread's id while its loop runs, so Stop (and Start) can tell
+  // a call from a handler on that thread, which cannot join itself.
+  std::atomic<std::thread::id> poll_thread{};
   std::mutex stop_mu;
   std::condition_variable stop_cv;
   bool stop = false;
-  bool thread_done = true;
+  // Each Start's loop runs only while this is still its generation.
+  uint64_t generation = 0;
 
   void note(const std::string &level, const std::string &message) {
     if (log) log(level, message);
     else if (level == "info") std::fprintf(stdout, "%s\n", message.c_str());
     else std::fprintf(stderr, "%s\n", message.c_str());
+  }
+
+#if IYA_WSFED_PEP
+  void report_stream(std::optional<iya::pep::EventStream> state) {
+    if (!pep || !state) return;
+    try {
+      pep->SetEventStream(*state);
+    } catch (const std::exception &ex) {
+      note("warn", std::string("ssf: the PEP was not told the stream state: ") + ex.what());
+    }
+  }
+#endif
+
+  void send_subject(bool add, const Json &subject) {
+    std::string endpoint;
+    std::string stream_id;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      if (!add_subjects || !running) return;
+      const char *name = add ? "add_subject_endpoint" : "remove_subject_endpoint";
+      endpoint = string_of(config.get(name));
+      stream_id = string_of(stream.get("stream_id"));
+    }
+    if (endpoint.empty() || stream_id.empty()) return;
+    Json body = j_obj();
+    j_put(body, "stream_id", j_string(stream_id));
+    j_put(body, "subject", subject);
+    if (add) j_put(body, "verified", j_bool(true));
+    std::string format = string_of(subject.get("format"));
+    if (format.empty()) format = "opaque";
+    std::string what = add ? "adding" : "removing";
+    try {
+      HttpResult outcome = call("POST", endpoint, &body);
+      if (outcome.status >= 200 && outcome.status < 300) {
+        std::lock_guard<std::mutex> lock(health_mu);
+        if (add) health.added++;
+        else health.removed++;
+        return;
+      }
+      std::string text = outcome.body.size() > 300 ? outcome.body.substr(0, 300) : outcome.body;
+      std::string line = "ssf: " + what + " a subject (" + format + ") on stream " + stream_id + " answered " +
+                         itoa_i(outcome.status) + ": " + text;
+      {
+        std::lock_guard<std::mutex> lock(health_mu);
+        if (outcome.status >= 400 && outcome.status < 500) health.refused++;
+        else health.failed++;
+        health.last_error = line;
+      }
+      // A 403 is expected in a race: the person's session at the
+      // transmitter ended before this call.
+      if (outcome.status == 403) note("warn", line);
+      else note("error", line);
+    } catch (const std::exception &ex) {
+      std::string line = "ssf: " + what + " a subject (" + format + ") on stream " + stream_id + " failed: " + ex.what();
+      {
+        std::lock_guard<std::mutex> lock(health_mu);
+        health.failed++;
+        health.last_error = line;
+      }
+      note("error", line);
+    }
+  }
+
+  void subject_call(bool add, const Session &session) {
+    std::string issuer;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      if (!add_subjects || !running) return;
+      issuer = string_of(config.get("issuer"));
+    }
+    Json subject;
+    if (!session.person.empty() && !issuer.empty()) {
+      subject = j_obj();
+      j_put(subject, "format", j_string("iss_sub"));
+      j_put(subject, "iss", j_string(issuer));
+      j_put(subject, "sub", j_string(session.person));
+    } else if (!session.email.empty()) {
+      subject = j_obj();
+      j_put(subject, "format", j_string("email"));
+      j_put(subject, "email", j_string(session.email));
+    } else {
+      return;
+    }
+    send_subject(add, subject);
+  }
+
+  void track(Session session) {
+    if (!session.email.empty()) session.email = lower_copy(session.email);
+    SubjectLocks::Held held(subject_locks, session.subject_key());
+    index.add(session);
+    subject_call(true, session);
+  }
+
+  void forget(const std::string &local_id) {
+    for (int attempt = 0; attempt < 8; attempt++) {
+      auto seen = index.get(local_id);
+      if (!seen) return;
+      std::string key = seen->subject_key();
+      SubjectLocks::Held held(subject_locks, key);
+      // Re-tracked under another subject since the look: look again.
+      auto taken = index.take_if(local_id, key);
+      if (!taken) continue;
+      std::vector<std::string> others;
+      if (!taken->person.empty()) others = index.by_person(taken->person);
+      else if (!taken->email.empty()) others = index.by_email(taken->email);
+      if (others.empty()) subject_call(false, *taken);
+      return;
+    }
+  }
+
+  void add_application_subject() {
+#if IYA_WSFED_PEP
+    if (!add_subjects || !pep) return;
+    std::string application = pep->Config().application;
+    if (application.empty()) return;
+    Json subject = j_obj();
+    j_put(subject, "format", j_string("opaque"));
+    j_put(subject, "id", j_string(application));
+    send_subject(true, subject);
+#endif
   }
 
   HttpResult call(const std::string &method, const std::string &url, const Json *body) {
@@ -408,6 +638,25 @@ struct SignalsReceiver::Impl {
       headers.emplace_back("content-type", "application/json");
     }
     return http_send(method, url, headers, sent, has_tls ? &tls : nullptr, "ssf");
+  }
+
+  // The same verification request the other receivers make. Not a new protocol.
+  void verify(const std::string &state) {
+    std::string endpoint;
+    std::string stream_id;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      endpoint = string_of(config.get("verification_endpoint"));
+      stream_id = string_of(stream.get("stream_id"));
+    }
+    if (endpoint.empty()) fail("ssf", "the transmitter publishes no verification_endpoint");
+    if (stream_id.empty()) fail("ssf", "the receiver has no stream yet");
+    Json body = j_obj();
+    j_put(body, "stream_id", j_string(stream_id));
+    if (!state.empty()) j_put(body, "state", j_string(state));
+    HttpResult answer = call("POST", endpoint, &body);
+    if (answer.status != 200 && answer.status != 204)
+      fail("ssf", "verification answered " + itoa_i(answer.status));
   }
 
   Json parse_body(const std::string &body) {
@@ -458,6 +707,60 @@ struct SignalsReceiver::Impl {
     return keys;
   }
 
+  // A stream found rather than created can predate an event type this
+  // receiver asks for now: the embedded PEP's pep-policies-changed, added once
+  // the configuration gained a pep section (or moved from central to local).
+  // Reused as it was, the transmitter never sends that type and the PEP hears
+  // of a change only on its fallback poll. PATCH merges the missing types in
+  // (SSF 1.0, updating a stream). A transmitter that refuses leaves the stream
+  // as it was, the refusal goes to the log as an error, and the receiver still
+  // starts.
+  Json with_requested_events(const Json &stream, const std::string &endpoint) {
+    auto listed = [&](const char *name) -> std::optional<std::vector<std::string>> {
+      const Json *list = stream.get(name);
+      if (!list || list->type != Json::Array) return std::nullopt;
+      std::vector<std::string> out;
+      for (const auto &item : list->arr) {
+        if (item.type == Json::String) out.push_back(item.text);
+      }
+      return out;
+    };
+    std::optional<std::vector<std::string>> requested = listed("events_requested");
+    if (!requested) requested = listed("events_delivered");
+    if (!requested) return stream;
+    std::vector<std::string> missing;
+    for (const auto &event : events_requested) {
+      if (!contains_str(*requested, event)) missing.push_back(event);
+    }
+    if (missing.empty()) return stream;
+    std::string stream_id = string_of(stream.get("stream_id"));
+    std::string names;
+    for (const auto &event : missing) names += (names.empty() ? "" : ", ") + event;
+    Json body = j_obj();
+    j_put(body, "stream_id", j_string(stream_id));
+    Json merged = j_arr();
+    for (const auto &event : *requested) merged.arr.push_back(j_string(event));
+    for (const auto &event : missing) merged.arr.push_back(j_string(event));
+    j_put(body, "events_requested", std::move(merged));
+    std::string line;
+    try {
+      HttpResult answer = call("PATCH", endpoint, &body);
+      Json updated = parse_body(answer.body);
+      if (answer.status == 200 && updated.type == Json::Object && string_of(updated.get("stream_id")) == stream_id) {
+        const Json *delivery = stream.get("delivery");
+        if (!updated.has("delivery") && delivery) j_put(updated, "delivery", *delivery);
+        return updated;
+      }
+      std::string text = json_dump(updated);
+      if (text.size() > 300) text.resize(300);
+      line = "ssf: adding " + names + " to stream " + stream_id + " answered " + itoa_i(answer.status) + ": " + text;
+    } catch (const std::exception &err) {
+      line = "ssf: adding " + names + " to stream " + stream_id + " failed: " + err.what();
+    }
+    note("error", line);
+    return stream;
+  }
+
   Json ensure_stream() {
     std::string endpoint;
     {
@@ -476,7 +779,7 @@ struct SignalsReceiver::Impl {
       for (const Json *item : all) {
         if (!item || item->type != Json::Object || string_of(item->get("stream_id")).empty()) continue;
         const Json *delivery = item->get("delivery");
-        if (delivery && string_of(delivery->get("method")) == kPoll) return *item;
+        if (delivery && string_of(delivery->get("method")) == kPoll) return with_requested_events(*item, endpoint);
       }
     } else if (answer.status != 404) {
       std::string text = json_dump(parsed);
@@ -596,7 +899,7 @@ struct SignalsReceiver::Impl {
           event.ended = false;
         }
         if (event.ended) {
-          for (const auto &local : sessions) index.remove(local);
+          for (const auto &local : sessions) forget(local);
         }
       }
       std::vector<HandlerFn> handlers_now;
@@ -689,12 +992,18 @@ struct SignalsReceiver::Impl {
     for (const auto &kv : kept) errs[kv.first] = kv.second;
   }
 
-  void loop() {
-    while (true) {
-      {
-        std::lock_guard<std::mutex> lock(mu);
-        if (!running) break;
-      }
+  bool alive(uint64_t gen) {
+    {
+      std::lock_guard<std::mutex> lock(stop_mu);
+      if (stop || generation != gen) return false;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    return running;
+  }
+
+  void loop(uint64_t gen) {
+    poll_thread.store(std::this_thread::get_id());
+    while (alive(gen)) {
       int delay = poll_interval_ms;
       try {
         bool more = poll_shared();
@@ -705,17 +1014,13 @@ struct SignalsReceiver::Impl {
         if (delay > 60000) delay = 60000;
       }
       std::unique_lock<std::mutex> lock(stop_mu);
-      if (stop_cv.wait_for(lock, std::chrono::milliseconds(delay), [&] { return stop || !running_relaxed(); })) break;
+      if (stop_cv.wait_for(lock, std::chrono::milliseconds(delay), [&] { return stop || generation != gen; })) break;
     }
-    std::lock_guard<std::mutex> lock(stop_mu);
-    thread_done = true;
-    stop_cv.notify_all();
+    std::thread::id me = std::this_thread::get_id();
+    poll_thread.compare_exchange_strong(me, std::thread::id());
   }
 
-  bool running_relaxed() {
-    std::lock_guard<std::mutex> lock(mu);
-    return running;
-  }
+  bool on_poll_thread() const { return poll_thread.load() == std::this_thread::get_id(); }
 
   bool poll_shared() {
     std::shared_ptr<Flight> mine;
@@ -736,7 +1041,16 @@ struct SignalsReceiver::Impl {
     std::exception_ptr err;
     try {
       result = poll_now();
+      // Under mu, so a poll that lands while Stop runs cannot report the
+      // stream back after Stop reported it down.
+#if IYA_WSFED_PEP
+      std::lock_guard<std::mutex> lock(mu);
+      report_stream(running ? pep_stream : std::optional<iya::pep::EventStream>(iya::pep::EventStream::Down));
+#endif
     } catch (...) {
+#if IYA_WSFED_PEP
+      if (pep) report_stream(iya::pep::EventStream::Down);
+#endif
       err = std::current_exception();
     }
     {
@@ -755,7 +1069,7 @@ struct SignalsReceiver::Impl {
   }
 };
 
-SignalsReceiver::SignalsReceiver(std::string transmitter, EndFn on_end, Options options) : impl_(std::make_unique<Impl>()) {
+SignalsReceiver::SignalsReceiver(std::string transmitter, EndFn on_end, Options options) : impl_(std::make_shared<Impl>()) {
   if (!on_end) fail("config", "onEndSessions is required");
   if (transmitter.compare(0, 7, "http://") != 0 && transmitter.compare(0, 8, "https://") != 0) {
     fail("config", "transmitter must be an http(s) URL");
@@ -776,76 +1090,147 @@ SignalsReceiver::SignalsReceiver(std::string transmitter, EndFn on_end, Options 
     impl_->tls.cert = options.tls_cert;
     impl_->tls.key = options.tls_key;
   }
+  impl_->add_subjects = options.add_subjects;
+#if IYA_WSFED_PEP
+  if (options.pep) {
+    if (!options.tls_key.empty()) {
+      std::optional<std::string> mine = iya::pep::PemThumbprint(options.tls_key);
+      std::string theirs = options.pep->KeyThumbprint();
+      if (mine && !mine->empty() && !theirs.empty() && *mine == theirs) {
+        fail("config", "the receiver's TLS client key is pep.assertionKey; the PEP needs a key of its own");
+      }
+    }
+    if (pep_wants_events(*options.pep)) {
+      impl_->pep = options.pep;
+      if (!contains_str(impl_->events_requested, iya::pep::kPoliciesChangedEvent)) {
+        impl_->events_requested.emplace_back(iya::pep::kPoliciesChangedEvent);
+      }
+      iya::pep::Pep *pep = options.pep;
+      impl_->handlers[iya::pep::kPoliciesChangedEvent].push_back([pep](const SignalEvent &event) {
+        pep->OnPolicyEvent(iya::pep::Parse(event.payload_json));
+      });
+    }
+  }
+#endif
 }
 
 SignalsReceiver::~SignalsReceiver() { Stop(); }
 SignalsReceiver::SignalsReceiver(SignalsReceiver &&) noexcept = default;
-SignalsReceiver &SignalsReceiver::operator=(SignalsReceiver &&) noexcept = default;
+SignalsReceiver &SignalsReceiver::operator=(SignalsReceiver &&other) noexcept {
+  if (this != &other) {
+    // The receiver being replaced stops first: its thread never outlives it.
+    Stop();
+    impl_ = std::move(other.impl_);
+  }
+  return *this;
+}
 
 void SignalsReceiver::Start() {
+  // The poll thread shares Impl with this object, never this object itself.
+  std::shared_ptr<Impl> impl = impl_;
+  if (!impl) fail("config", "the receiver was moved from");
+  if (impl->on_poll_thread()) fail("config", "Start cannot be called from a handler on the poll thread");
+  std::lock_guard<std::mutex> life(impl->life_mu);
   {
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    if (impl_->running) return;
+    std::lock_guard<std::mutex> lock(impl->mu);
+    if (impl->running) return;
   }
-  Json config = impl_->discover();
+  Json config = impl->discover();
   {
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    impl_->config = config;
+    std::lock_guard<std::mutex> lock(impl->mu);
+    impl->config = config;
   }
-  impl_->jwks(true);
-  Json stream = impl_->ensure_stream();
+  impl->jwks(true);
+  Json stream = impl->ensure_stream();
+#if IYA_WSFED_PEP
+  if (impl->pep) {
+    const char *event = iya::pep::kPoliciesChangedEvent;
+    auto carries = [&](const char *name) -> std::optional<bool> {
+      const Json *list = stream.get(name);
+      if (!list || list->type != Json::Array) return std::nullopt;
+      for (const auto &item : list->arr) {
+        if (item.type == Json::String && item.text == event) return true;
+      }
+      return false;
+    };
+    std::optional<bool> delivered_carries = carries("events_delivered");
+    bool carried = true;
+    if (delivered_carries) carried = *delivered_carries;
+    else {
+      std::optional<bool> requested_carries = carries("events_requested");
+      if (requested_carries) carried = *requested_carries;
+    }
+    iya::pep::EventStream state = carried ? iya::pep::EventStream::Requested : iya::pep::EventStream::Excluded;
+    impl->pep_stream = state;
+    impl->report_stream(state);
+  }
+#endif
   const Json *delivery = stream.get("delivery");
   if (!delivery || string_of(delivery->get("endpoint_url")).empty()) fail("ssf", "the stream has no poll endpoint_url");
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  if (impl_->running) {
-    impl_->stream = stream;
-    return;
-  }
-  impl_->stream = stream;
-  impl_->running = true;
   {
-    std::lock_guard<std::mutex> stop_lock(impl_->stop_mu);
-    impl_->stop = false;
-    impl_->thread_done = false;
+    std::lock_guard<std::mutex> lock(impl->mu);
+    if (impl->running) {
+      impl->stream = stream;
+      return;
+    }
+    impl->stream = stream;
+    impl->running = true;
+  }
+  uint64_t gen = 0;
+  {
+    std::lock_guard<std::mutex> stop_lock(impl->stop_mu);
+    impl->stop = false;
+    gen = ++impl->generation;
   }
   const Json *delivered = stream.get("events_delivered");
   int count = delivered && delivered->type == Json::Array ? static_cast<int>(delivered->arr.size()) : 0;
-  impl_->note("info", "ssf: polling stream " + string_of(stream.get("stream_id")) + " at " + string_of(delivery->get("endpoint_url")) +
+  impl->note("info", "ssf: polling stream " + string_of(stream.get("stream_id")) + " at " + string_of(delivery->get("endpoint_url")) +
                           ", delivering " + itoa_i(count) + " event type(s)");
-  impl_->thread = std::thread([this] { impl_->loop(); });
+  impl->add_application_subject();
+  // A thread that stopped itself from a handler was detached and ends on
+  // its own; one that is still joinable is joined before it is replaced.
+  if (impl->thread.joinable()) impl->thread.join();
+  // The thread owns a reference to Impl, never to this object: a receiver
+  // moved or destroyed while the thread runs leaves it nothing dangling.
+  impl->thread = std::thread([impl, gen] { impl->loop(gen); });
 }
 
 void SignalsReceiver::Stop() {
-  if (!impl_) return;
+  std::shared_ptr<Impl> impl = impl_;
+  if (!impl) return;
   {
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    impl_->running = false;
+    std::lock_guard<std::mutex> lock(impl->mu);
+    impl->running = false;
+#if IYA_WSFED_PEP
+    if (impl->pep) impl->report_stream(iya::pep::EventStream::Down);
+#endif
   }
   {
-    std::lock_guard<std::mutex> lock(impl_->stop_mu);
-    impl_->stop = true;
+    std::lock_guard<std::mutex> lock(impl->stop_mu);
+    impl->stop = true;
   }
-  impl_->stop_cv.notify_all();
-  if (impl_->thread.joinable()) {
-    auto start = std::chrono::steady_clock::now();
-    while (impl_->thread.joinable()) {
-      {
-        std::lock_guard<std::mutex> lock(impl_->stop_mu);
-        if (impl_->thread_done) break;
-      }
-      if (std::chrono::steady_clock::now() - start > std::chrono::seconds(20)) break;
-      impl_->stop_cv.notify_all();
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    if (impl_->thread.joinable()) {
-      std::lock_guard<std::mutex> lock(impl_->stop_mu);
-      if (impl_->thread_done) impl_->thread.join();
-      else impl_->thread.detach();
-    }
+  impl->stop_cv.notify_all();
+  if (impl->on_poll_thread()) {
+    // From a handler or onEndSessions on the poll thread, which cannot join
+    // itself. The loop ends when that callback returns, and the thread's own
+    // reference keeps Impl alive until it does. When another thread is in
+    // Start or Stop it joins this one; otherwise nobody will, so detach.
+    std::unique_lock<std::mutex> life(impl->life_mu, std::try_to_lock);
+    if (life.owns_lock() && impl->thread.joinable()) impl->thread.detach();
+    return;
   }
+  // Always joined: once Stop returns, no handler or onEndSessions runs on
+  // the poll thread. A poll in flight ends within the HTTP timeout; a handler
+  // that blocks holds Stop for as long as it blocks.
+  std::lock_guard<std::mutex> life(impl->life_mu);
+  if (impl->thread.joinable()) impl->thread.join();
 }
 
-bool SignalsReceiver::PollOnce() { return impl_->poll_shared(); }
+bool SignalsReceiver::PollOnce() {
+  std::shared_ptr<Impl> impl = impl_;
+  if (!impl) fail("config", "the receiver was moved from");
+  return impl->poll_shared();
+}
 
 void SignalsReceiver::On(const std::string &event_type, HandlerFn handler) {
   std::lock_guard<std::mutex> lock(impl_->mu);
@@ -854,25 +1239,48 @@ void SignalsReceiver::On(const std::string &event_type, HandlerFn handler) {
 
 void SignalsReceiver::Track(const std::string &local_id, const std::string &name_id, const std::string &name_id_format,
                             const std::string &session_index, const std::string &subject_value, const std::string &email) {
+  Track(local_id, name_id, name_id_format, session_index, subject_value, email, 0);
+}
+
+void SignalsReceiver::Track(const std::string &local_id, const std::string &name_id, const std::string &name_id_format,
+                            const std::string &session_index, const std::string &subject_value, const std::string &email,
+                            int64_t expires_at_ms) {
+  if (!impl_) return;
   Session session;
+  session.expires_at_ms = expires_at_ms > 0 ? expires_at_ms : 0;
   session.local_id = local_id;
   session.person = subject_value;
   session.email = email;
   if (session.email.empty() && name_id_format == "urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress") session.email = name_id;
   session.idp_session = session_index;
   (void)impl_->subject_attribute;
-  impl_->index.add(std::move(session));
+  impl_->track(std::move(session));
 }
 
 void SignalsReceiver::Untrack(const std::string &local_id) {
-  if (impl_) impl_->index.remove(local_id);
+  if (impl_) impl_->forget(local_id);
+}
+
+bool SignalsReceiver::IsTracked(const std::string &local_id) const {
+  return impl_ && impl_->index.contains(local_id);
 }
 
 std::vector<std::string> SignalsReceiver::SessionsByPerson(const std::string &person) const { return impl_->index.by_person(person); }
 
+SignalsReceiver::SubjectsHealth SignalsReceiver::GetSubjectsHealth() const {
+  if (!impl_) return SubjectsHealth{};
+  std::lock_guard<std::mutex> lock(impl_->health_mu);
+  return impl_->health;
+}
+
 std::string SignalsReceiver::StreamId() const {
   std::lock_guard<std::mutex> lock(impl_->mu);
   return string_of(impl_->stream.get("stream_id"));
+}
+
+void SignalsReceiver::Verify(const std::string &state) {
+  if (!impl_) fail("ssf", "receiver is null");
+  impl_->verify(state);
 }
 
 }  // namespace iya::wsfed

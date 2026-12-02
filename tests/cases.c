@@ -12,6 +12,7 @@
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -187,6 +188,8 @@ typedef struct Stub {
   int nerrs;
   EVP_PKEY *key;
   EVP_PKEY *other;
+  int subjects;
+  char refuse[64];
 } Stub;
 
 static int stub_has_locked(char list[][160], int n, const char *jti) {
@@ -316,8 +319,10 @@ static void stub_handle(const char *method, const char *target, const char *body
     *status = 200;
     *response_body = aprintf(
         "{\"issuer\":\"%s\",\"jwks_uri\":\"%s/jwks\",\"configuration_endpoint\":\"%s/ssf/stream\","
-        "\"verification_endpoint\":\"%s/ssf/verify\",\"delivery_methods_supported\":[\"urn:ietf:rfc:8936\"]}",
-        stub->base, stub->base, stub->base, stub->base);
+        "\"verification_endpoint\":\"%s/ssf/verify\",\"delivery_methods_supported\":[\"urn:ietf:rfc:8936\"]%s%s%s%s%s}",
+        stub->base, stub->base, stub->base, stub->base, stub->subjects ? ",\"add_subject_endpoint\":\"" : "",
+        stub->subjects ? stub->base : "", stub->subjects ? "/ssf/subjects:add\",\"remove_subject_endpoint\":\"" : "",
+        stub->subjects ? stub->base : "", stub->subjects ? "/ssf/subjects:remove\"" : "");
   } else if (strcmp(path, "/jwks") == 0) {
     *status = 200;
     *response_body = aprintf("{\"keys\":[%s]}", stub->jwk);
@@ -335,6 +340,14 @@ static void stub_handle(const char *method, const char *target, const char *body
     snprintf(id, sizeof id, "s%d", stub->created);
     *status = 201;
     *response_body = stream_json(stub, id);
+  } else if (stub->subjects && (strcmp(path, "/ssf/subjects:add") == 0 || strcmp(path, "/ssf/subjects:remove") == 0)) {
+    if (stub->refuse[0] && body && strstr(body, stub->refuse)) {
+      *status = 403;
+      *response_body = strdup("{\"err\":\"no session for that subject\"}");
+    } else {
+      *status = 200;
+      *response_body = strdup("{}");
+    }
   } else if (strncmp(path, "/ssf/poll/", 10) == 0) {
     if (body && strstr(body, "\"ack\"")) {
       const char *lb = strchr(strstr(body, "\"ack\""), '[');
@@ -522,7 +535,9 @@ void TestPollStreamEndsTheNamedSessions(void) {
   iya_wsfed_receiver_on(receiver, "*", remember_seen, &seen);
   must_start(receiver);
   iya_wsfed_receiver_stop(receiver);
-  if (stub->created != 1 || strcmp(iya_wsfed_receiver_stream_id(receiver), "s1") != 0) dief("stream %d %s", stub->created, iya_wsfed_receiver_stream_id(receiver));
+  char *stream_id = iya_wsfed_receiver_stream_id(receiver);
+  if (stub->created != 1 || !stream_id || strcmp(stream_id, "s1") != 0) dief("stream %d %s", stub->created, stream_id ? stream_id : "");
+  iya_wsfed_string_free(stream_id);
   track_login(receiver, "L-a1", "alice", "IDP-A1");
   track_login(receiver, "L-a2", "alice", "IDP-A2");
   track_login(receiver, "L-b1", "bob", "IDP-B1");
@@ -553,7 +568,9 @@ void TestPollStreamEndsTheNamedSessions(void) {
   iya_wsfed_receiver *again = must_receiver(stub->base, end_ok, NULL, NULL, NULL);
   must_start(again);
   iya_wsfed_receiver_stop(again);
-  if (stub->created != 1 || strcmp(iya_wsfed_receiver_stream_id(again), "s1") != 0) dief("reattach %d %s", stub->created, iya_wsfed_receiver_stream_id(again));
+  char *again_id = iya_wsfed_receiver_stream_id(again);
+  if (stub->created != 1 || !again_id || strcmp(again_id, "s1") != 0) dief("reattach %d %s", stub->created, again_id ? again_id : "");
+  iya_wsfed_string_free(again_id);
   iya_wsfed_receiver_free(again);
   iya_wsfed_receiver_free(receiver);
   free(alice_session);
@@ -586,8 +603,10 @@ void TestForgedSetsAreReported(void) {
   char *foreign = stub_put(stub, ev("session_revoked"), subject, NULL, NULL, NULL, "https://evil.example");
   must_poll(receiver);
   int people = iya_wsfed_receiver_person_count(receiver, "urn:uuid:carol");
-  const char *only = iya_wsfed_receiver_person_id(receiver, "urn:uuid:carol", 0);
+  char *only = iya_wsfed_receiver_person_id(receiver, "urn:uuid:carol", 0);
   if (ended.n != 0 || people != 1 || !only || strcmp(only, "L-c1") != 0) die("session stayed");
+  if (iya_wsfed_receiver_person_id(receiver, "urn:uuid:carol", 1) != NULL) die("past the end is NULL");
+  iya_wsfed_string_free(only);
   must_poll(receiver);
   if (!stub_has(stub, 1, forged) || !stub_has(stub, 1, mis) || !stub_has(stub, 1, foreign)) die("setErrs");
   iya_wsfed_receiver_free(receiver);
@@ -1000,17 +1019,19 @@ void TestConfigureSignalsBehavior(void) {
              "base, with_ssf, off, on, bad = sys.argv[2:]\n"
              "files = files_of(base)\n"
              "ssf = files_of(with_ssf)\n"
-             "assert any(call[\"path\"].endswith(\"/applications/add-certificate\") for call in plan_for(ssf, \"https://localhost:8081\", \"\"))\n"
-             "assert not any(call[\"path\"].endswith(\"/applications/add-certificate\") for call in plan_for(files, \"https://localhost:8081\", \"\"))\n"
+             "assert any(call[\"path\"].endswith(\"/applications/issue-tls-client-certificate\") for call in plan_for(ssf, \"https://localhost:8081\", \"\"))\n"
+             "assert not any(call[\"path\"].endswith(\"/applications/add-certificate\") for call in plan_for(ssf, \"https://localhost:8081\", \"\"))\n"
+             "assert not any(call[\"path\"].endswith(\"/applications/issue-tls-client-certificate\") for call in plan_for(files, \"https://localhost:8081\", \"\"))\n"
              "off_files = files_of(off)\n"
              "assert off_files[\"signals\"] is False\n"
              "assert off_files[\"ssf_transmitter\"] == \"https://localhost:8081\"\n"
              "assert off_files[\"realm\"] == \"http://localhost:3000/\"\n"
              "assert off_files[\"reply_url\"] == \"http://localhost:3000/wsfed\"\n"
-             "assert not any(call[\"path\"].endswith(\"/applications/add-certificate\") for call in plan_for(off_files, \"https://localhost:8081\", \"\"))\n"
+             "assert not any(call[\"path\"].endswith(\"/applications/issue-tls-client-certificate\") for call in plan_for(off_files, \"https://localhost:8081\", \"\"))\n"
              "assert not any(call[\"path\"].endswith(\"/roles/add-member\") for call in plan_for(off_files, \"https://localhost:8081\", \"\"))\n"
              "assert \"signals\" not in files_of(on)\n"
-             "assert any(call[\"path\"].endswith(\"/applications/add-certificate\") for call in plan_for(files_of(on), \"https://localhost:8081\", \"\"))\n"
+             "assert any(call[\"path\"].endswith(\"/applications/issue-tls-client-certificate\") for call in plan_for(files_of(on), \"https://localhost:8081\", \"\"))\n"
+             "assert not any(call[\"path\"].endswith(\"/applications/add-certificate\") for call in plan_for(files_of(on), \"https://localhost:8081\", \"\"))\n"
              "try:\n"
              "    files_of(bad)\n"
              "except ValueError as err:\n"
@@ -1189,8 +1210,8 @@ void TestGenerateKeysNamesTheCertificateAfterTheRealm(void) {
   X509 *cert = cert_from_pem(pem);
   char *subject = subject_rfc2253(cert);
   char *cn = common_name_of(cert);
-  const char *want = "CN=wsfed-caep-nodejs relying party http://localhost:3000/";
-  const char *cn_want = "wsfed-caep-nodejs relying party http://localhost:3000/";
+  const char *want = "CN=wsfed-caep-c demo RP,OU=http://localhost:3000/";
+  const char *cn_want = "wsfed-caep-c demo RP";
   if (strcmp(subject, want) != 0 || strcmp(cn, cn_want) != 0) dief("subject %s cn %s", subject, cn);
   X509_free(cert);
   free(subject);
@@ -1270,6 +1291,9 @@ void TestSignInCleanupAndLogout(void) {
   char *home_url = aprintf("%s/", base);
   iya_http_response *home = http_must("GET", home_url, "", "", sid_cookie);
   if (!contains(iya_http_body(home), "Signed in as <strong>alice-1234</strong>") || !contains(iya_http_body(home), "https://idp.test"))
+    die(iya_http_body(home));
+  if (!contains(iya_http_body(home), "role=\"tablist\"") || !contains(iya_http_body(home), ">Identity<") ||
+      !contains(iya_http_body(home), "CAEP &amp; RISC events") || !contains(iya_http_body(home), ">Policy enforcement<"))
     die(iya_http_body(home));
   iya_http_response_free(home);
   char *clean_url = aprintf("%s/wsfed?wa=wsignoutcleanup1.0", base);
@@ -1363,3 +1387,499 @@ void TestLiveStatusReportsTheSignInWithoutTokens(void) {
   free(login_url);
   free(reply_url);
 }
+
+/* ---- pass 2: generate-keys names, the ssf client pair, the subject index,
+   and the PEP's C API ---- */
+
+static char *san_uri_of(X509 *cert) {
+  GENERAL_NAMES *names = X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
+  char *out = strdup("");
+  if (!names) return out;
+  for (int i = 0; i < sk_GENERAL_NAME_num(names); i++) {
+    const GENERAL_NAME *name = sk_GENERAL_NAME_value(names, i);
+    if (name->type != GEN_URI) continue;
+    free(out);
+    out = strndup((const char *)ASN1_STRING_get0_data(name->d.uniformResourceIdentifier),
+                  (size_t)ASN1_STRING_length(name->d.uniformResourceIdentifier));
+    break;
+  }
+  GENERAL_NAMES_free(names);
+  return out;
+}
+
+static X509 *cert_at(const char *path) {
+  char *pem = read_all(path);
+  if (!pem) dief("%s cannot be read", path);
+  X509 *cert = cert_from_pem(pem);
+  free(pem);
+  return cert;
+}
+
+static void expect_name(const char *cert_path, const char *subject_want, const char *uri_want) {
+  X509 *cert = cert_at(cert_path);
+  char *subject = subject_rfc2253(cert);
+  char *uri = san_uri_of(cert);
+  if (strcmp(subject, subject_want) != 0 || strcmp(uri, uri_want) != 0) dief("subject %s uri %s", subject, uri);
+  free(subject);
+  free(uri);
+  X509_free(cert);
+}
+
+// Rust cli.rs: --realm names the realm, else the configuration's moved as the
+// demo moves it (--public-url or PUBLIC_URL replaces the origin, else PORT a
+// loopback port), and --cn names the certificate and keeps the OU and SAN.
+void TestGenerateKeysTakesARealmAPublicUrlAndKeepsTheNameWithCn(void) {
+  unsetenv("PUBLIC_URL");
+  unsetenv("PORT");
+  char dir[] = "/tmp/wsfedkeyXXXXXX";
+  if (!mkdtemp(dir)) die("mkdtemp");
+  char *config = aprintf("%s/wsfed.json", dir);
+  write_text(config,
+             "{\"realm\":\"http://localhost:3000/\",\"replyUrl\":\"http://localhost:3000/wsfed\",\"idpMetadata\":\"x\","
+             "\"privateKey\":\"k.pem\",\"certificate\":\"c.pem\"}");
+  char *cert_path = aprintf("%s/c.pem", dir);
+  char *argv1[] = {"generate-keys", "--config", config, "--bits", "2048", "--cn", "Orders RP", "--public-url",
+                   "https://rp.example.com/"};
+  if (iya_wsfed_cli(9, argv1) != 0) die("generate-keys --public-url");
+  expect_name(cert_path, "CN=Orders RP,OU=https://rp.example.com/", "https://rp.example.com/");
+  setenv("PORT", "8443", 1);
+  char *argv2[] = {"generate-keys", "--config", config, "--bits", "2048", "--force"};
+  if (iya_wsfed_cli(6, argv2) != 0) die("generate-keys PORT");
+  expect_name(cert_path, "CN=wsfed-caep-c demo RP,OU=http://localhost:8443/", "http://localhost:8443/");
+  setenv("PUBLIC_URL", "https://public.example.org", 1);
+  if (iya_wsfed_cli(6, argv2) != 0) die("generate-keys PUBLIC_URL");
+  expect_name(cert_path, "CN=wsfed-caep-c demo RP,OU=https://public.example.org/", "https://public.example.org/");
+  unsetenv("PUBLIC_URL");
+  unsetenv("PORT");
+  char *key2 = aprintf("%s/k2.pem", dir);
+  char *cert2 = aprintf("%s/c2.pem", dir);
+  char *argv3[] = {"generate-keys", "--key", key2, "--cert", cert2, "--bits", "2048", "--realm", "https://r.test/", "--cn",
+                   "Named"};
+  if (iya_wsfed_cli(11, argv3) != 0) die("generate-keys --realm");
+  expect_name(cert2, "CN=Named,OU=https://r.test/", "https://r.test/");
+  char *argv4[] = {"generate-keys", "--config", config, "--bits", "2048", "--force", "--realm", "https://given.test/"};
+  if (iya_wsfed_cli(8, argv4) != 0) die("generate-keys --realm over --config");
+  expect_name(cert_path, "CN=wsfed-caep-c demo RP,OU=https://given.test/", "https://given.test/");
+  free(key2);
+  free(cert2);
+  free(cert_path);
+  free(config);
+}
+
+static char *json_text(const char *raw) {
+  size_t n = strlen(raw);
+  char *out = malloc(n * 2 + 3);
+  size_t j = 0;
+  out[j++] = '"';
+  for (size_t i = 0; i < n; i++) {
+    if (raw[i] == '\n') {
+      out[j++] = '\\';
+      out[j++] = 'n';
+    } else {
+      out[j++] = raw[i];
+    }
+  }
+  out[j++] = '"';
+  out[j] = 0;
+  return out;
+}
+
+// Rust config.rs: a blank ssf.clientCertificate or ssf.clientKey is absent,
+// the two go together, and they must be a TLS client identity.
+void TestSsfClientIdentityIsAPairAndBlankIsAbsent(void) {
+  ensure_keys();
+  char *rp_cert = json_text(rp_cert_pem());
+  char *rp_key = json_text(rp_key_pem());
+  char *idp_cert = json_text(idp_cert_pem());
+  char *extra = aprintf("\"ssf\":{\"clientCertificate\":\"\",\"clientKey\":\"   \"}");
+  char *json = cfg_json(NULL, 1, extra);
+  iya_wsfed_party *party = must_party(json);
+  if (strcmp(iya_wsfed_ssf_client_certificate(party), "") != 0 || strcmp(iya_wsfed_ssf_client_key(party), "") != 0)
+    die("blank is absent");
+  iya_wsfed_party_free(party);
+  free(json);
+  free(extra);
+  extra = aprintf("\"ssf\":{\"clientCertificate\":%s,\"clientKey\":\"\"}", rp_cert);
+  json = cfg_json(NULL, 1, extra);
+  must_fail_party(json, "config", "go together");
+  free(json);
+  free(extra);
+  extra = aprintf("\"ssf\":{\"clientCertificate\":%s,\"clientKey\":%s}", idp_cert, rp_key);
+  json = cfg_json(NULL, 1, extra);
+  must_fail_party(json, "config", "not a TLS client identity");
+  free(json);
+  free(extra);
+  extra = aprintf("\"ssf\":{\"clientCertificate\":%s,\"clientKey\":%s}", rp_key, rp_key);
+  json = cfg_json(NULL, 1, extra);
+  must_fail_party(json, "config", "not a TLS client identity");
+  free(json);
+  free(extra);
+  extra = aprintf("\"ssf\":{\"clientCertificate\":7,\"clientKey\":%s}", rp_key);
+  json = cfg_json(NULL, 1, extra);
+  must_fail_party(json, "config", "must be a PEM or a file path");
+  free(json);
+  free(extra);
+  extra = aprintf("\"ssf\":{\"clientCertificate\":%s,\"clientKey\":%s}", rp_cert, rp_key);
+  json = cfg_json(NULL, 1, extra);
+  party = must_party(json);
+  if (!contains(iya_wsfed_ssf_client_certificate(party), "BEGIN CERTIFICATE")) die("the pair is kept");
+  if (!contains(iya_wsfed_ssf_client_key(party), "PRIVATE KEY")) die("the key is kept");
+  iya_wsfed_party_free(party);
+  free(json);
+  free(extra);
+  free(rp_cert);
+  free(rp_key);
+  free(idp_cert);
+}
+
+// Rust receiver.rs SubjectsHealth: every Add Subject and Remove Subject call
+// is counted, a 4xx as refused, and the last refusal is kept.
+void TestSubjectsHealthCountsAddAndRemove(void) {
+  iya_http_server *server = NULL;
+  Stub *stub = stub_open(&server);
+  stub->subjects = 1;
+  snprintf(stub->refuse, sizeof stub->refuse, "%s", "urn:uuid:bob");
+  iya_wsfed_receiver_options options;
+  iya_wsfed_receiver_options_init(&options);
+  options.transmitter = stub->base;
+  options.poll_interval_ms = 60000;
+  iya_wsfed_error err;
+  memset(&err, 0, sizeof err);
+  iya_wsfed_receiver *receiver = iya_wsfed_receiver_create(&options, end_ok, NULL, NULL, NULL, &err);
+  if (!receiver) die(err.message);
+  must_start(receiver);
+  track_login(receiver, "a1", "alice", "s-a1");
+  track_login(receiver, "a2", "alice", "s-a2");
+  track_login(receiver, "b1", "bob", "s-b1");
+  iya_wsfed_subjects_health health;
+  if (iya_wsfed_receiver_subjects_health(receiver, &health) != 0) die("health");
+  if (health.added != 2 || health.refused != 1 || health.removed != 0 || health.failed != 0)
+    dief("after adds %llu %llu %llu %llu", health.added, health.refused, health.removed, health.failed);
+  if (!contains(health.last_error, "403")) die(health.last_error);
+  iya_wsfed_receiver_untrack(receiver, "a1");
+  if (iya_wsfed_receiver_subjects_health(receiver, &health) != 0 || health.removed != 0) die("a1 is not the last");
+  iya_wsfed_receiver_untrack(receiver, "a2");
+  if (iya_wsfed_receiver_subjects_health(receiver, &health) != 0 || health.removed != 1) die("a2 is the last");
+  if (iya_wsfed_receiver_is_tracked(receiver, "a2")) die("a2 is untracked");
+  iya_wsfed_receiver_stop(receiver);
+  iya_wsfed_receiver_free(receiver);
+  stub_close(stub, server);
+}
+
+// Rust session.rs: an index entry past its expiry is not tracked and is
+// dropped from the lookups.
+void TestAnExpiredSessionIsNotTracked(void) {
+  iya_wsfed_receiver *receiver = must_receiver("http://127.0.0.1:9", end_ok, NULL, NULL, NULL);
+  long long now = wall_ms();
+  iya_wsfed_receiver_track_until(receiver, "gone", "carol", "", "", "urn:uuid:carol", "", now - 1000);
+  iya_wsfed_receiver_track_until(receiver, "live", "dave", "", "", "urn:uuid:dave", "", now + 600000);
+  iya_wsfed_receiver_track(receiver, "forever", "erin", "", "", "urn:uuid:erin", "");
+  if (iya_wsfed_receiver_is_tracked(receiver, "gone")) die("an expired session is not tracked");
+  if (!iya_wsfed_receiver_is_tracked(receiver, "live")) die("a live session is tracked");
+  if (!iya_wsfed_receiver_is_tracked(receiver, "forever")) die("no expiry is never");
+  if (iya_wsfed_receiver_person_count(receiver, "urn:uuid:carol") != 0) die("the expired session is dropped");
+  if (iya_wsfed_receiver_person_count(receiver, "urn:uuid:dave") != 1) die("the live one is found");
+  iya_wsfed_receiver_free(receiver);
+}
+
+static iya_wsfed_login *signed_in(iya_wsfed_party *party) {
+  char *made = signed_assertion(NULL, NULL, 0);
+  char *result = wresult_xml(made, NULL, NULL, NULL, 0, 0);
+  const char *ids[] = {"_r"};
+  iya_wsfed_error err;
+  memset(&err, 0, sizeof err);
+  iya_wsfed_login *login = submit(party, result, "id=_r", ids, 1, &err);
+  if (!login) die(err.message);
+  free(made);
+  free(result);
+  return login;
+}
+
+static iya_wsfed_access read_order(void) {
+  iya_wsfed_access access;
+  memset(&access, 0, sizeof access);
+  access.action = "read";
+  access.resource_type = "order";
+  access.resource_id = "42";
+  return access;
+}
+
+static void expect_decision(const iya_wsfed_decision *got, const char *kind, int status) {
+  if (strcmp(got->kind, kind) != 0 || got->http_status != status || got->permit != (status == 200))
+    dief("decision %s %d (%s), want %s %d", got->kind, got->http_status, got->why, kind, status);
+  if (!got->obligations_json || !got->advice_json) die("obligations and advice are always JSON");
+}
+
+// No pep section (or no PEP in this build): unavailable, 403, and the access
+// members are still checked.
+void TestCApiDecideWithoutAPepIsUnavailable(void) {
+  if (iya_wsfed_has_pep() != IYA_WSFED_PEP_BUILT) die("iya_wsfed_has_pep names the build");
+  char *json = cfg_json(NULL, 1, NULL);
+  iya_wsfed_party *party = must_party(json);
+  iya_wsfed_login *login = signed_in(party);
+  iya_wsfed_access access = read_order();
+  iya_wsfed_decision got;
+  iya_wsfed_error err;
+  memset(&err, 0, sizeof err);
+  if (iya_wsfed_decide(party, login, &access, &got, &err) != 0) die(err.message);
+  expect_decision(&got, "unavailable", 403);
+  if (strcmp(got.obligations_json, "[]") != 0 || strcmp(got.advice_json, "[]") != 0) die("nothing to discharge");
+  iya_wsfed_decision_free(&got);
+  if (got.obligations_json || got.advice_json) die("decision_free clears");
+  if (iya_wsfed_decide(party, NULL, &access, &got, &err) != 0) die(err.message);
+  expect_decision(&got, IYA_WSFED_PEP_BUILT ? "deny" : "unavailable", 403);
+  iya_wsfed_decision_free(&got);
+  access.context_json = "[1]";
+  memset(&err, 0, sizeof err);
+  if (iya_wsfed_decide(party, login, &access, &got, &err) == 0) die("a context that is not an object is refused");
+  expect_err(1, &err, "config", "must be a JSON object");
+  access.context_json = "{not json";
+  memset(&err, 0, sizeof err);
+  if (iya_wsfed_decide(party, login, &access, &got, &err) == 0) die("a context that is not JSON is refused");
+  expect_err(1, &err, "config", "is not JSON");
+  access.context_json = NULL;
+  memset(&err, 0, sizeof err);
+  if (iya_wsfed_decide(party, login, NULL, &got, &err) == 0) die("an access is required");
+  iya_wsfed_receiver *receiver = must_receiver("http://127.0.0.1:9", end_ok, NULL, NULL, NULL);
+  if (iya_wsfed_decide_session(party, receiver, "nobody", login, &access, &got, &err) != 0) die(err.message);
+  expect_decision(&got, IYA_WSFED_PEP_BUILT ? "deny" : "unavailable", 403);
+  iya_wsfed_decision_free(&got);
+  char *status = NULL;
+  if (iya_wsfed_pep_status(party, &status, &err) != 0) die(err.message);
+  if (strcmp(status, "{}") != 0) die(status);
+  iya_wsfed_string_free(status);
+  iya_wsfed_receiver_free(receiver);
+  iya_wsfed_login_free(login);
+  iya_wsfed_party_free(party);
+  free(json);
+}
+
+void TestCApiReceiverOptions(void) {
+  iya_wsfed_receiver_options options;
+  memset(&options, 0x5a, sizeof options);
+  iya_wsfed_receiver_options_init(&options);
+  if (options.add_subjects != 1 || options.transmitter || options.tls_key || options.pep_of || options.poll_interval_ms)
+    die("init is the defaults");
+  iya_wsfed_error err;
+  memset(&err, 0, sizeof err);
+  if (iya_wsfed_receiver_create(NULL, end_ok, NULL, NULL, NULL, &err)) die("options are required");
+  options.transmitter = "ftp://transmitter.test";
+  memset(&err, 0, sizeof err);
+  if (iya_wsfed_receiver_create(&options, end_ok, NULL, NULL, NULL, &err)) die("an http(s) transmitter");
+  expect_err(1, &err, "config", "http(s)");
+  char *json = cfg_json(NULL, 1, NULL);
+  iya_wsfed_party *party = must_party(json);
+  options.transmitter = "http://127.0.0.1:9";
+  options.tls_cert = rp_cert_pem();
+  options.tls_key = rp_key_pem();
+  options.add_subjects = 0;
+  options.pep_of = party;
+  memset(&err, 0, sizeof err);
+  iya_wsfed_receiver *receiver = iya_wsfed_receiver_create(&options, end_ok, NULL, NULL, NULL, &err);
+  if (!receiver) die(err.message);
+  iya_wsfed_receiver_free(receiver);
+  iya_wsfed_party_free(party);
+  free(json);
+}
+
+#if IYA_WSFED_PEP_BUILT
+
+static char *ec_key_file(const char *dir, const char *name) {
+  EVP_PKEY *key = EVP_EC_gen("P-256");
+  if (!key) die("an EC key");
+  char *path = aprintf("%s/%s", dir, name);
+  FILE *f = fopen(path, "w");
+  if (!f || PEM_write_PrivateKey(f, key, NULL, NULL, 0, NULL, NULL) != 1) die("the EC key is written");
+  fclose(f);
+  EVP_PKEY_free(key);
+  return path;
+}
+
+typedef struct Pdp {
+  pthread_mutex_t mu;
+  char base[160];
+  int evaluations;
+  char last[4096];
+} Pdp;
+
+// A central PDP: the first evaluation answers a Permit with an obligation and
+// advice, the next a Deny, and so on in turn. Everything else is accepted.
+static void pdp_handle(const char *method, const char *target, const char *body, void *user, int *status,
+                       char **response_body) {
+  Pdp *pdp = user;
+  (void)method;
+  const char *path = target ? target : "";
+  *status = 200;
+  if (strncmp(path, "/oauth2/token", 13) == 0) {
+    *response_body = strdup("{\"access_token\":\"pep-token\",\"token_type\":\"DPoP\",\"expires_in\":300}");
+  } else if (strncmp(path, "/xacml/pep/register", 19) == 0) {
+    *status = 201;
+    *response_body = strdup("{\"registered\":true}");
+  } else if (strncmp(path, "/xacml/pep/heartbeat", 20) == 0) {
+    *response_body = strdup("{\"acknowledged\":true,\"current\":true}");
+  } else if (strncmp(path, "/access/v1/evaluation", 21) == 0) {
+    pthread_mutex_lock(&pdp->mu);
+    int n = pdp->evaluations++;
+    snprintf(pdp->last, sizeof pdp->last, "%s", body ? body : "");
+    pthread_mutex_unlock(&pdp->mu);
+    if (n % 2 == 0) {
+      *response_body = strdup(
+          "{\"decision\":true,\"context\":{\"obligations\":[{\"id\":\"o1\",\"type\":\"step-up\",\"properties\":"
+          "{\"acr_value\":\"phr\"}}],\"advice\":[{\"id\":\"urn:example:advice:banner\",\"attributes\":"
+          "[{\"id\":\"urn:example:text\",\"value\":\"be careful\"}]}]}}");
+    } else {
+      *response_body = strdup("{\"decision\":false,\"context\":{\"reason_admin\":{\"en\":\"not the owner\"}}}");
+    }
+  } else {
+    *response_body = strdup("{}");
+  }
+}
+
+static Pdp *pdp_open(iya_http_server **server) {
+  Pdp *pdp = calloc(1, sizeof *pdp);
+  pthread_mutex_init(&pdp->mu, NULL);
+  int port = 0;
+  *server = iya_http_serve(pdp_handle, pdp, &port);
+  if (!*server || port <= 0 || port == 3000 || port == 8081 || (port >= 18481 && port <= 18495)) die("pdp stub port");
+  snprintf(pdp->base, sizeof pdp->base, "http://127.0.0.1:%d", port);
+  return pdp;
+}
+
+static int pdp_count(Pdp *pdp) {
+  pthread_mutex_lock(&pdp->mu);
+  int n = pdp->evaluations;
+  pthread_mutex_unlock(&pdp->mu);
+  return n;
+}
+
+static iya_wsfed_party *central_party(const Pdp *pdp, char **key_out) {
+  char dir[] = "/tmp/wsfedcpepXXXXXX";
+  if (!mkdtemp(dir)) die("mkdtemp");
+  char *key = ec_key_file(dir, "pep.pem");
+  char *extra = aprintf(
+      "\"signals\":false,\"pep\":{\"name\":\"pep-c-api\",\"mode\":\"central\",\"assertionKey\":\"%s\",\"pdpUrl\":\"%s\","
+      "\"application\":\"orders\",\"supportedObligations\":[\"step-up\"],\"timeoutMs\":3000,\"pollIntervalMs\":60000,"
+      "\"fallbackPollMs\":60000,\"heartbeatIntervalMs\":60000}",
+      key, pdp->base);
+  char *json = cfg_json(NULL, 1, extra);
+  iya_wsfed_party *party = must_party(json);
+  free(extra);
+  free(json);
+  if (key_out) *key_out = key;
+  else free(key);
+  return party;
+}
+
+void TestCApiDecidePermitAndDenyFromAStub(void) {
+  iya_http_server *server = NULL;
+  Pdp *pdp = pdp_open(&server);
+  iya_wsfed_party *party = central_party(pdp, NULL);
+  iya_wsfed_login *login = signed_in(party);
+  iya_wsfed_access access = read_order();
+  access.action_properties_json = "{\"verb\":\"GET\"}";
+  access.resource_properties_json = "{\"owner\":\"alice\"}";
+  access.context_json = "{\"ip\":\"192.0.2.7\"}";
+  iya_wsfed_decision got;
+  iya_wsfed_error err;
+  memset(&err, 0, sizeof err);
+  if (iya_wsfed_decide(party, login, &access, &got, &err) != 0) die(err.message);
+  expect_decision(&got, "permit", 200);
+  if (!contains(got.obligations_json, "\"id\":\"o1\"") || !contains(got.obligations_json, "\"type\":\"step-up\"") ||
+      !contains(got.obligations_json, "\"acr_value\":\"phr\""))
+    die(got.obligations_json);
+  if (!contains(got.advice_json, "urn:example:advice:banner") || !contains(got.advice_json, "be careful"))
+    die(got.advice_json);
+  iya_wsfed_decision_free(&got);
+  pthread_mutex_lock(&pdp->mu);
+  char sent[4096];
+  snprintf(sent, sizeof sent, "%s", pdp->last);
+  pthread_mutex_unlock(&pdp->mu);
+  if (!contains(sent, "\"verb\":\"GET\"") || !contains(sent, "\"owner\":\"alice\"") ||
+      !contains(sent, "\"ip\":\"192.0.2.7\"") || !contains(sent, "\"application\":\"orders\""))
+    dief("the evaluation carries the whole access: %s", sent);
+  if (iya_wsfed_decide(party, login, &access, &got, &err) != 0) die(err.message);
+  expect_decision(&got, "deny", 403);
+  if (!contains(got.why, "not the owner")) die(got.why);
+  if (strcmp(got.obligations_json, "[]") != 0 || strcmp(got.advice_json, "[]") != 0) die("a Deny discharges nothing");
+  iya_wsfed_decision_free(&got);
+  if (pdp_count(pdp) != 2) dief("evaluations %d", pdp_count(pdp));
+  iya_wsfed_login_free(login);
+  iya_wsfed_party_free(party);
+  iya_http_server_close(server);
+}
+
+void TestCApiDecideSessionDeniesAnUntrackedSession(void) {
+  iya_http_server *server = NULL;
+  Pdp *pdp = pdp_open(&server);
+  char *key = NULL;
+  iya_wsfed_party *party = central_party(pdp, &key);
+  iya_wsfed_login *login = signed_in(party);
+  iya_wsfed_access access = read_order();
+  iya_wsfed_receiver *receiver = must_receiver("http://127.0.0.1:9", end_ok, NULL, NULL, NULL);
+  iya_wsfed_decision got;
+  iya_wsfed_error err;
+  memset(&err, 0, sizeof err);
+  if (iya_wsfed_decide_session(party, receiver, "nope", login, &access, &got, &err) != 0) die(err.message);
+  expect_decision(&got, "deny", 403);
+  if (!contains(got.why, "no signed-in session")) die(got.why);
+  iya_wsfed_decision_free(&got);
+  if (pdp_count(pdp) != 0) die("an untracked session is not asked about");
+  iya_wsfed_receiver_track(receiver, "s1", "alice-1234", "", "_session1", "urn:uuid:alice", "");
+  if (iya_wsfed_decide_session(party, receiver, "s1", login, &access, &got, &err) != 0) die(err.message);
+  expect_decision(&got, "permit", 200);
+  iya_wsfed_decision_free(&got);
+  if (pdp_count(pdp) != 1) die("a tracked session is asked about");
+  iya_wsfed_receiver_free(receiver);
+  // The receiver's TLS client key may not be the PEP's key.
+  char *pem = read_all(key);
+  iya_wsfed_receiver_options options;
+  iya_wsfed_receiver_options_init(&options);
+  options.transmitter = "http://127.0.0.1:9";
+  options.tls_key = pem;
+  options.pep_of = party;
+  memset(&err, 0, sizeof err);
+  if (iya_wsfed_receiver_create(&options, end_ok, NULL, NULL, NULL, &err)) die("the PEP's key is refused");
+  expect_err(1, &err, "config", "pep.assertionKey");
+  free(pem);
+  free(key);
+  iya_wsfed_login_free(login);
+  iya_wsfed_party_free(party);
+  iya_http_server_close(server);
+}
+
+void TestCApiPepStatus(void) {
+  iya_http_server *server = NULL;
+  Pdp *pdp = pdp_open(&server);
+  iya_wsfed_party *party = central_party(pdp, NULL);
+  char *status = NULL;
+  iya_wsfed_error err;
+  memset(&err, 0, sizeof err);
+  if (iya_wsfed_pep_status(party, &status, &err) != 0) die(err.message);
+  const char *want[] = {"\"name\":\"pep-c-api\"", "\"mode\":\"central\"", "\"application\":\"orders\"",
+                        "\"keyThumbprint\":\"", "\"pdpUrl\":\"", "\"eventStream\":", "\"uptime\":",
+                        "\"decisions\":0", "\"protocolVersion\":1", "\"permitCacheEntries\":"};
+  for (size_t i = 0; i < sizeof want / sizeof want[0]; i++) {
+    if (!contains(status, want[i])) dief("status lacks %s: %s", want[i], status);
+  }
+  if (contains(status, "PRIVATE KEY") || contains(status, "assertionKey")) die("the status holds no secret");
+  iya_wsfed_string_free(status);
+  if (iya_wsfed_pep_status(NULL, &status, &err) == 0) die("a party is required");
+  iya_wsfed_party_free(party);
+  iya_http_server_close(server);
+}
+
+#else
+
+// Rust config.rs: a build without the PEP refuses a pep section rather than
+// running with every decision it asked for silently missing.
+void TestAPepSectionIsRefusedWithoutThePep(void) {
+  char *json = cfg_json(NULL, 1, "\"pep\":{\"name\":\"p\",\"assertionKey\":\"k.pem\"}");
+  must_fail_party(json, "config", "no embedded PEP (build with -DIYA_WSFED_PEP=ON)");
+  free(json);
+  json = cfg_json(NULL, 1, "\"pep\":null");
+  iya_wsfed_party *party = must_party(json);
+  iya_wsfed_party_free(party);
+  free(json);
+}
+
+#endif
