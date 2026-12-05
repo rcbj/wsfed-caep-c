@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -266,6 +267,48 @@ std::string show_key(const Json &status, const char *key) { return show(pick(sta
 std::string raw_string(const Json *v) {
   if (v == nullptr || v->type != Json::String) return {};
   return v->text;
+}
+
+// One deadline per process. A file that never appears is left for FromFile.
+void wait_for_ssf_client_files(const Json &raw, const std::string &config_path) {
+  static std::chrono::steady_clock::time_point deadline;
+  static bool deadline_set = false;
+  if (const Json *signals = raw.get("signals"); signals && signals->type == Json::Bool && !signals->b) return;
+  const Json *ssf = raw.get("ssf");
+  if (!ssf || ssf->type != Json::Object) return;
+  std::string base = abs_path(config_path);
+  auto slash = base.find_last_of('/');
+  base = slash == std::string::npos ? cwd_path() : base.substr(0, slash);
+  const char *members[] = {"clientKey", "clientCertificate"};
+  std::string paths[2];
+  int count = 0;
+  for (const char *member : members) {
+    std::string text = string_of(ssf->get(member));
+    if (text.rfind("file:", 0) == 0) text = text.substr(5);
+    if (text.empty() || text.find("-----BEGIN") != std::string::npos || text.rfind("env:", 0) == 0) continue;
+    paths[count++] = text[0] == '/' ? text : join_path(base, text);
+  }
+  if (count == 0) return;
+  if (!deadline_set) {
+    double seconds = 30;
+    if (const char *env = std::getenv("SSF_CLIENT_WAIT_SECONDS")) {
+      char *end = nullptr;
+      double parsed = std::strtod(env, &end);
+      if (end != env) seconds = parsed;
+    }
+    if (!(seconds >= 0)) seconds = 0;
+    deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<int>(seconds * 1000));
+    deadline_set = true;
+  }
+  for (int i = 0; i < count; ++i) {
+    for (;;) {
+      std::error_code ec;
+      auto size = std::filesystem::file_size(paths[i], ec);
+      if (!ec && std::filesystem::is_regular_file(paths[i]) && size > 0) break;
+      if (std::chrono::steady_clock::now() >= deadline) return;
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+  }
 }
 
 std::string ago(const Json &status, const char *ms_key, const char *plain, bool past) {
@@ -972,6 +1015,7 @@ int DemoMain(int argc, char **argv) {
                 overrides.type = Json::Object;
                 if (!realm.empty()) overrides.obj.emplace_back("realm", obj_string(realm));
                 if (!reply.empty()) overrides.obj.emplace_back("replyUrl", obj_string(reply));
+                wait_for_ssf_client_files(raw, path);
                 RelyingParty party = RelyingParty::FromFile(path, json_dump(overrides));
                 bool signals_off = raw.get("signals") && raw.get("signals")->type == Json::Bool && !raw.get("signals")->b;
                 const Json *ssf = raw.get("ssf");
