@@ -57,8 +57,8 @@ ROOT = Path(__file__).resolve().parent.parent
 PEP_MODES = ("central", "local")
 SSF_CLIENT_KEY = "generated/ssf-client.key"
 SSF_CLIENT_CERT = "generated/ssf-client.crt"
-SSF_CLIENT_LABEL = "wsfed demo SSF receiver"
-PEP_NAME = "pep-wsfed-demo"
+SSF_CLIENT_LABEL = "wsfed-caep-c demo SSF receiver"
+PEP_NAME = "pep-wsfed-caep-c-demo"
 PEP_KEY = "generated/pep-key.pem"
 PEP_KEY_IN_SECTION = "file:generated/pep-key.pem"
 PEP_GROUP = "remote-peps"
@@ -119,7 +119,7 @@ def usage() -> str:
                   their paths (default: unset; $PUBLIC_URL). Without it, a loopback realm and
                   reply URL follow the running demo's PORT, then $PORT. Any other host is left
                   as written.
-  --test-user     The test user to create (default: wsfed-demo-user). Its password is
+  --test-user     The test user to create (default: wsfed-caep-c-demo-user). Its password is
                   $WSFED_DEMO_USER_PASSWORD, or one is generated and written to
                   demo/generated/<name>.password (mode 0600); only that path is printed.
   --no-test-user  Do not create a test user.
@@ -130,7 +130,7 @@ def usage() -> str:
                   catalogue row and the application's own policy (enforced), and a pep section
                   written into the configuration. A bare --pep is local. attr1 is defined and set
                   only with --pep.
-  --pep-name      The PEP's service account (default: pep-wsfed-demo). The certificate request's
+  --pep-name      The PEP's service account (default: pep-wsfed-caep-c-demo). The certificate request's
                   CN is this name.
   --dry-run       Print what would be done, and send nothing. No key and no secret is printed.
 
@@ -196,7 +196,7 @@ def parse_args(argv: list[str], env: dict | None = None) -> dict:
         "idp": (env.get("IYA_STS_URL") or "https://localhost:8081").rstrip("/"),
         "public_url": (env.get("PUBLIC_URL") or "http://localhost:3000").rstrip("/"),
         "public_url_given": bool(env.get("PUBLIC_URL")),
-        "test_user": "wsfed-demo-user",
+        "test_user": "wsfed-caep-c-demo-user",
         "dry_run": False,
         "help": False,
         "pep": "",

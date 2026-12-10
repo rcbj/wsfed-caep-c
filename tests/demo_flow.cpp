@@ -382,7 +382,7 @@ class Hub {
       return JsonResp(200, CatalogueBody(), {{"ETag", "\"c1\""}});
     }
     if (req.method == "POST" && req.path == "/xacml/pip") {
-      std::string value = req.body.find(">wsfed-demo-user<") == std::string::npos ? "not-abc123" : "abc123";
+      std::string value = req.body.find(">wsfed-caep-c-demo-user<") == std::string::npos ? "not-abc123" : "abc123";
       HttpResp resp;
       resp.status = 200;
       resp.type = "application/xml";
@@ -767,7 +767,7 @@ void Run() {
 
   app.StartSignals(hub.origin, 3600000, "", "", "", false, pep);
   if (!WaitPolls(hub, 1)) Fail("the receiver did not poll");
-  std::string allowed = demo_sign_in(app, fed, "wsfed-demo-user");
+  std::string allowed = demo_sign_in(app, fed, "wsfed-caep-c-demo-user");
   std::string denied = demo_sign_in(app, fed, "wsfed-demo-denied");
 
   auto home = Call(app, "GET", "/", allowed);

@@ -18,7 +18,7 @@ src/demo.cpp), as the Java demo does in Demo.java.
 #2026-#2028 (IYA_STS_IMAGE). The host install script runs with --pep central.
 A copy, demo/wsfed.pep-local.json, says local. After sign-in, GET /orders/42
 is 200, POST /orders/42 is 403, and GET /attribute-protected is 200. A second
-user, wsfed-demo-user-denied, has attr1=not-abc123 and is 403 on that page and
+user, wsfed-caep-c-demo-user-denied, has attr1=not-abc123 and is 403 on that page and
 200 on GET /orders/42. The demo is then started again with
 WSFED_CONFIG=/app/demo/wsfed.pep-local.json for the same checks, and a policy
 flip to deny read must make GET /orders/42 answer 403 within PEP_FLIP_TIMEOUT
@@ -87,7 +87,7 @@ PROFILE = {
     "configure": ["python3", "scripts/configure_iya_sts.py"],
     "config_file": "demo/wsfed.json",
     "password_env": "WSFED_DEMO_USER_PASSWORD",
-    "test_user": "wsfed-demo-user",
+    "test_user": "wsfed-caep-c-demo-user",
 }
 
 
