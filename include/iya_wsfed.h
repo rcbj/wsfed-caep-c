@@ -141,6 +141,9 @@ void iya_wsfed_keypair_free(iya_wsfed_keypair *pair);
 
 char *iya_wsfed_sign(const char *xml, const char *element_id, const char *key_pem, const char *cert_pem,
                      iya_wsfed_error *err);
+/* 0 when the enveloped signature on xml's document element verifies against
+   cert_pem (the identity provider's certificate); otherwise nonzero and err set. */
+int iya_wsfed_signature_verifies(const char *xml, const char *cert_pem, iya_wsfed_error *err);
 
 int iya_wsfed_cli(int argc, char **argv);
 

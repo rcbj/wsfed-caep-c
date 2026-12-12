@@ -347,6 +347,23 @@ inline std::string canonicalize(xmlNodePtr node, const std::string &algorithm, c
       c = next;
     }
   }
+  if (mode == XML_C14N_1_0) {
+    // Inclusive canonicalization of an element inside a document renders every
+    // namespace in scope there, the ancestors' declarations included (the nearest
+    // declaration of a prefix wins).
+    std::vector<std::string> seen;
+    for (xmlNsPtr ns = copy->nsDef; ns; ns = ns->next) seen.push_back(ns->prefix ? reinterpret_cast<const char *>(ns->prefix) : "");
+    for (xmlNodePtr parent = node->parent; parent && parent->type == XML_ELEMENT_NODE; parent = parent->parent) {
+      for (xmlNsPtr ns = parent->nsDef; ns; ns = ns->next) {
+        std::string prefix = ns->prefix ? reinterpret_cast<const char *>(ns->prefix) : "";
+        bool known = false;
+        for (const auto &have : seen) known = known || have == prefix;
+        if (known) continue;
+        seen.push_back(prefix);
+        xmlNewNs(copy, ns->href, ns->prefix);
+      }
+    }
+  }
   ensure_ns(copy);
   std::vector<std::string> prefixes;
   std::string cur;

@@ -2,7 +2,7 @@
 # suite built with ThreadSanitizer (tests/tsan.sh). TSAN=required (CI) fails
 # the build where TSan cannot run; the default skips it out loud.
 # The demo image below does not run it.
-FROM debian:bookworm AS test
+FROM debian:trixie AS test
 ARG TSAN=auto
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake pkg-config libssl-dev libxml2-dev python3 git ca-certificates \
@@ -28,7 +28,7 @@ RUN cmake -S . -B build-nopep -DIYA_WSFED_PEP=OFF && cmake --build build-nopep \
  && grep -q 'define IYA_WSFED_PEP 0' /tmp/pkg-shared/include/iya/wsfed_build.h \
  && ! ldd /tmp/consumer-shared/consumer | grep -q libiya_pep
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake pkg-config libssl-dev libxml2-dev wget git ca-certificates \
  && rm -rf /var/lib/apt/lists/*

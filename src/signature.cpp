@@ -16,13 +16,6 @@ bool is_c14n(const std::string &alg) {
   return alg == EXC_C14N || alg == EXC_C14N_COMMENTS || alg == C14N10 || alg == C14N10_COMMENTS;
 }
 
-const EVP_MD *sig_md(const std::string &alg) {
-  if (alg == kRsaSha256) return EVP_sha256();
-  if (alg == "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384") return EVP_sha384();
-  if (alg == "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512") return EVP_sha512();
-  return nullptr;
-}
-
 const EVP_MD *digest_md(const std::string &alg) {
   if (alg == "http://www.w3.org/2001/04/xmlenc#sha256") return EVP_sha256();
   if (alg == "http://www.w3.org/2001/04/xmldsig-more#sha384") return EVP_sha384();
@@ -51,8 +44,12 @@ std::vector<unsigned char> b64_el(xmlNodePtr el) {
   }
 }
 
+// The reference's octets: the enveloped-signature transform, then the listed
+// canonicalization. With none listed, XMLDSig section 4.4.3.2 serializes the
+// node-set with inclusive Canonical XML 1.0 (iya-sts's ECDSA signatures list only
+// enveloped-signature).
 std::string reference_c14n(xmlNodePtr element, const std::vector<xmlNodePtr> &transforms) {
-  std::string algorithm = EXC_C14N;
+  std::string algorithm = C14N10;
   std::string prefixes;
   bool enveloped = false;
   for (xmlNodePtr transform : transforms) {
@@ -128,10 +125,10 @@ std::string verify_signed(xmlNodePtr el, const std::vector<std::shared_ptr<Cert>
     fail("signature", what + "'s signature uses the canonicalization " + shown + ", which is refused");
   }
   std::string sig_alg = algorithm_of(signed_info, "SignatureMethod");
-  const EVP_MD *md = sig_md(sig_alg);
-  if (!md) {
+  if (!sigalg::xml_method_supported(sig_alg)) {
     std::string shown = sig_alg.empty() ? "(none)" : sig_alg;
-    fail("signature", what + "'s signature uses " + shown + ", which is refused (SHA-1 and non-RSA algorithms are not accepted)");
+    fail("signature", what + "'s signature uses " + shown + ", which is refused (accepted: " +
+                          sigalg::xml_signature_method_list() + "; SHA-1 is not)");
   }
   auto refs = children(signed_info, NS_DS, "Reference");
   if (refs.size() != 1) {
@@ -177,7 +174,6 @@ std::string verify_signed(xmlNodePtr el, const std::vector<std::shared_ptr<Cert>
   }
   xmlNodePtr c14n_method = one_child(signed_info, NS_DS, "CanonicalizationMethod");
   std::string info = canonicalize(signed_info, c14n_alg, prefixes_of(c14n_method), false);
-  auto hashed = hash_data_md(md, info);
   xmlNodePtr sig_value = one_child(sig, NS_DS, "SignatureValue");
   std::vector<unsigned char> sig_bytes;
   try {
@@ -188,12 +184,17 @@ std::string verify_signed(xmlNodePtr el, const std::vector<std::shared_ptr<Cert>
   std::string reason = "the signature does not verify";
   for (const auto &cert : certs) {
     EVP_PKEY *pub = X509_get_pubkey(cert->cert);
-    if (!pub || !EVP_PKEY_is_a(pub, "RSA")) {
-      if (pub) EVP_PKEY_free(pub);
-      reason = "the certificate key is not RSA";
+    if (!pub) {
+      reason = "the certificate has no public key this library reads";
       continue;
     }
-    bool ok = rsa_verify_pkcs1(pub, md, hashed.data(), hashed.size(), sig_bytes.data(), sig_bytes.size());
+    bool ok = false;
+    try {
+      ok = sigalg::verify_xml(pub, sig_alg, info, sig_bytes.data(), sig_bytes.size());
+    } catch (const sigalg::Unavailable &unavailable) {
+      EVP_PKEY_free(pub);
+      fail("signature", what + "'s signature cannot be verified: " + unavailable.what());
+    }
     EVP_PKEY_free(pub);
     if (!ok) {
       reason = "the signature does not verify";
@@ -242,6 +243,14 @@ std::string sign_enveloped(const std::string &xml, const std::string &element_id
   xmlNodePtr value = one_child(sig, NS_DS, "SignatureValue");
   xmlNodeSetContent(value, BAD_CAST b64_encode(raw.data(), raw.size()).c_str());
   return dump_doc(doc.doc);
+}
+
+void VerifyEnveloped(const std::string &xml, const std::string &cert_pem) {
+  auto cert = load_certificate(cert_pem);
+  Xml doc = parse_xml(xml, "the signed element");
+  assert_unique_ids(doc.root());
+  std::string what = "the " + std::string(doc.root() && doc.root()->name ? reinterpret_cast<const char *>(doc.root()->name) : "document");
+  if (verify_signed(doc.root(), {cert}, what).empty()) fail("signature", what + " is not signed");
 }
 
 std::string SignEnveloped(const std::string &xml, const std::string &element_id, const std::string &key_pem,

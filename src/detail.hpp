@@ -5,6 +5,7 @@
 
 #include "crypto.hpp"
 #include "json.hpp"
+#include "sigalg.hpp"
 #include "xml.hpp"
 
 #include <cstdint>
