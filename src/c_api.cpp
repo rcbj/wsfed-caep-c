@@ -473,6 +473,16 @@ char *iya_wsfed_sign(const char *xml, const char *element_id, const char *key_pe
   }
 }
 
+int iya_wsfed_signature_verifies(const char *xml, const char *cert_pem, iya_wsfed_error *err) {
+  try {
+    iya::wsfed::VerifyEnveloped(xml ? xml : "", cert_pem ? cert_pem : "");
+    return 0;
+  } catch (const std::exception &ex) {
+    report_std(err, ex);
+    return 1;
+  }
+}
+
 int iya_wsfed_cli(int argc, char **argv) { return iya::wsfed::CliMain(argc, argv); }
 
 int iya_wsfed_subject_of(const char *sub_json, const char *issuer, iya_wsfed_subject *out, iya_wsfed_error *err) {

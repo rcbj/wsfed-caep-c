@@ -36,7 +36,7 @@ class IyaWsfedCaepConan(ConanFile):
         cmake_layout(self, src_folder="src")
 
     def requirements(self):
-        self.requires("openssl/[>=3 <4]")
+        self.requires("openssl/[>=3.5 <4]")
         self.requires("libxml2/[>=2.12 <3]")
 
     def validate(self):
