@@ -44,11 +44,13 @@ Sign-in uses `wa=wsignin1.0`, `wtrealm`, `wreply`, and `wctx`.
 
 `signals` omitted or `true` is on. The resolved configuration omits the key in that case (`signals_set` stays false) and the receiver runs when a transmitter is configured. `false` is stored, does not start a receiver, and does not require transmitter metadata. Any other value is refused with `signals must be true or false`.
 
-The library signs with exclusive canonicalization `http://www.w3.org/2001/10/xml-exc-c14n#`, RSA-SHA256 `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`, and digest sha256. What it verifies is under [Signature algorithms](#signature-algorithms). Content encryption is AES-GCM and AES-CBC. Key transport is RSA-OAEP. Success status is `urn:oasis:names:tc:SAML:2.0:status:Success`. OpenSSL performs the cryptography. libxml2 parses XML and performs exclusive canonicalization. The JSON parser and the HTTP/1.1 client are in this repository.
+What the library verifies and what it signs are under [Signature algorithms](#signature-algorithms); what it decrypts is under [Encryption algorithms](#encryption-algorithms). Success status is `urn:oasis:names:tc:SAML:2.0:status:Success`. OpenSSL performs the cryptography. libxml2 parses XML and performs exclusive canonicalization. The JSON parser and the HTTP/1.1 client are in this repository.
 
 **Plain http (#14).** Federation metadata from a URL and every Shared Signals transmitter call (configuration, JWKS, stream and poll) use https. A plain `http://` URL is refused before any connection unless its host is loopback (`127.0.0.0/8`, `::1`, `localhost`); a URL with userinfo is never loopback, and a URL with whitespace or a control character is refused. The error keeps the fetch's code (`metadata`, `ssf`) and names the scheme and host only. There is no opt-out. The relying party's own realm and reply URL may stay http; they are never fetched.
 
 ## Signature algorithms
+
+### Verified
 
 `src/sigalg.cpp` verifies every signature an iya-sts identity provider can put on what this library receives, on OpenSSL. The verifier chooses the algorithm from its own list and the key, never from the token alone. JWS rows are Security Event Tokens on the Shared Signals stream (`VerifyCompactJws`, C `iya_wsfed_jws_verify`). XML Signature rows are the SAML 2.0 assertion inside the sign-in response's RSTR (`HandleReply`, and `VerifyEnveloped` / `iya_wsfed_signature_verifies`).
 
@@ -96,6 +98,33 @@ The library signs with exclusive canonicalization `http://www.w3.org/2001/10/xml
 - **rcbj/iya-sts#2692**: iya-sts's ECDSA XML signatures list only the enveloped-signature transform and omit exclusive C14N. Until that is fixed, an ECDSA-signed assertion from iya-sts fails its digest once it is nested, and in WS-Federation it is always nested in the RSTR, so an iya-sts realm signing assertions with ECDSA cannot sign in to this relying party. The library follows XML Signature and does not work around it; RSA and post-quantum signatures are not affected.
 - **Runtime**: OpenSSL 3.5 or later (Apache-2.0) provides every algorithm, including ML-DSA, SLH-DSA and the FIPS 204 context string. CMake asks for it (`find_package(OpenSSL 3.5)`), the Conan recipe requires `openssl/[>=3.5 <4]`, the code does not compile against older headers, and a process that loads an older `libcrypto` at run time refuses a post-quantum signature with "needs OpenSSL 3.5 or later; this process runs …". libxml2 (2.12 or later in the Conan recipe) parses and canonicalizes XML. C++17. The Docker images are Debian trixie (OpenSSL 3.5).
 - **Interop**: `tests/vectors` holds vectors made by iya-sts's signer (data only). `tests/sig_vectors.cpp` runs them through `VerifyCompactJws` and `VerifyEnveloped`: every valid one verifies, every altered one is refused with the `signature` error, and `TestEveryListedAlgorithmHasAPassingVector` fails if any algorithm or SignatureMethod on the list has no vector that verifies.
+
+### Signed by the library
+
+The relying party itself signs nothing on the wire. A sign-in request (`Login`, `wa=wsignin1.0`) is a plain query string, with no signature parameter. The relying-party metadata (`Metadata`) is not signed. A sign-out cleanup (`IsSignOutCleanup`) is only recognised. The library offers one signing call to the application, and the embedded PEP signs its own credentials when a `pep` section is configured:
+
+| What is signed | Algorithms offered | Default | Key types / sizes | How it is chosen (config option) |
+|---|---|---|---|---|
+| An enveloped XML Signature on a caller-supplied element (`SignEnveloped`, C `iya_wsfed_sign`) | SignatureMethod `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256` (RSA PKCS#1 v1.5) only; DigestMethod `http://www.w3.org/2001/04/xmlenc#sha256`; CanonicalizationMethod and the Reference's second Transform `http://www.w3.org/2001/10/xml-exc-c14n#`, after `http://www.w3.org/2000/09/xmldsig#enveloped-signature`; KeyInfo carries the X.509 certificate given | the only choice | RSA private key in PEM (`load_private_key` refuses any other key type, unencrypted PEM only); no minimum size is enforced when signing | Not configurable. The caller passes the element ID, key and certificate. The signature goes after the element's `saml:Issuer` |
+| The embedded PEP's RFC 7523 client assertion and its RFC 9449 DPoP proofs (`iya-pep-c` at the pinned commit, `SigningKey`) | `ES256` for an EC P-256 key; `RS256` for an RSA key | follows the key | EC P-256 or RSA of 2048 bits or more; any other key is refused at load | `pep.assertionKey` ([docs/remote-pep.md](docs/remote-pep.md)). It must not be `privateKey` or the Shared Signals TLS client key |
+
+`CreateSelfSignedKeyPair` (C `iya_wsfed_generate_keys`) makes an RSA key (3072 bits when `bits` is 0; the value given is used as is) and a self-signed X.509 certificate signed with RSA PKCS#1 v1.5 SHA-256, key usage `digitalSignature, keyEncipherment`. The subject key identifier is the SHA-1 of the PKCS#1 public key (an identifier, not a signature).
+
+## Encryption algorithms
+
+The library encrypts nothing. It decrypts what the identity provider encrypts to the relying party's `certificate`, with `privateKey` (an RSA key; `load_private_key` refuses any other type). `src/encryption.cpp` (`decrypt_element`, `unwrap_key`) does the work on OpenSSL.
+
+| What | Key management (key transport) | Content encryption | Refused | Config |
+|---|---|---|---|---|
+| `saml:EncryptedAssertion`, or a bare `xenc:EncryptedData`, in the RSTR (`HandleReply`) | `http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p` and `http://www.w3.org/2009/xmlenc11#rsa-oaep`, from the first `xenc:EncryptedKey`. OAEP DigestMethod `http://www.w3.org/2000/09/xmldsig#sha1` (the default when absent), `http://www.w3.org/2001/04/xmlenc#sha256`, `http://www.w3.org/2001/04/xmldsig-more#sha384`, `http://www.w3.org/2001/04/xmlenc#sha512`. MGF (`xenc11#rsa-oaep` only) `http://www.w3.org/2009/xmlenc11#mgf1sha1` (default), `#mgf1sha256`, `#mgf1sha384`, `#mgf1sha512`; the MGF1 hash must equal the OAEP digest | `http://www.w3.org/2009/xmlenc11#aes128-gcm`, `#aes192-gcm`, `#aes256-gcm` (12-octet IV, 128-bit tag); `http://www.w3.org/2001/04/xmlenc#aes128-cbc`, `#aes192-cbc`, `#aes256-cbc` (16-octet IV, XML Encryption padding). The unwrapped key must be the cipher's length | RSA PKCS#1 v1.5 key transport (`http://www.w3.org/2001/04/xmlenc#rsa-1_5`) and every other key transport, key agreement (ECDH-ES) and key wrap; an EncryptedKey with no method; an OAEP digest or MGF not listed; different OAEP and MGF1 hashes; any other content method (3DES included); a missing EncryptedKey | `privateKey` and `certificate`. `wantAssertionsEncrypted: true` refuses a plain assertion; without it both are accepted |
+| `saml:EncryptedID` in the Subject | as above | as above | as above | as above |
+| `saml:EncryptedAttribute` in the AttributeStatement | as above | as above | as above | as above |
+
+**Published in metadata**: when `certificate` is set, `Metadata` writes a `KeyDescriptor use="encryption"` with that certificate and the `EncryptionMethod`s `http://www.w3.org/2009/xmlenc11#aes256-gcm`, `http://www.w3.org/2009/xmlenc11#aes128-gcm`, `http://www.w3.org/2009/xmlenc11#rsa-oaep` and `http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p` (`write_rp_metadata`). The decryptor accepts more than the metadata advertises (AES-192-GCM and AES-CBC). The same key pair is the relying party's encryption key.
+
+There is no JWE: Security Event Tokens are signed JWS only. TLS (metadata, the Shared Signals transmitter, the PEP) is OpenSSL's, through the HTTP client.
+
+**Other cryptography**: the sign-in request id carried in `wctx` is 20 octets from OpenSSL's CSPRNG (`RAND_bytes`, `random_hex`), as is the self-signed certificate's serial. The replay cache stores the identity provider's entityID and the assertion ID as given, not hashed. Key thumbprints that keep the PEP's key separate are RFC 7638 SHA-256 (`iya::pep::PemThumbprint`). The embedded PEP's DPoP proofs carry `ath` (SHA-256 of the access token). The library makes no session cookie; that is the application's.
 
 ## Tests
 
