@@ -11,8 +11,10 @@ namespace {
 
 const char *kUsage =
     "Usage:\n"
-    "  wsfed-caep generate-keys --config <wsfed.json> [--realm <url>] [--public-url <url>] [--cn <name>] [--days <n>] [--bits <n>] [--force]\n"
-    "  wsfed-caep generate-keys --key <file> --cert <file> [--realm <url>] [--cn <name>] [--days <n>] [--bits <n>] [--force]\n"
+    "  wsfed-caep generate-keys --config <wsfed.json> [--realm <url>] [--public-url <url>] [--type <t>] [--cn <name>] [--days <n>] [--bits <n>] [--force]\n"
+    "  wsfed-caep generate-keys --key <file> --cert <file> [--realm <url>] [--type <t>] [--cn <name>] [--days <n>] [--bits <n>] [--force]\n"
+    "      --type is rsa (the default; --bits 2048, 3072 or 4096), ec-p256, ec-p384, ec-p521, ml-kem-512, ml-kem-768\n"
+    "      or ml-kem-1024: the key iya-sts or another identity provider encrypts tokens to.\n"
     "      A new RSA key and a self-signed certificate, written where the configuration's privateKey and\n"
     "      certificate point (or to --key and --cert). Refuses to replace existing files without --force.\n"
     "      The key decrypts encrypted assertions, and authenticates the Shared Signals receiver only when\n"
@@ -156,8 +158,9 @@ int CliMain(int argc, char **argv) {
         }
       }
       // --cn names the certificate and keeps the OU and the URI SAN of the realm.
+      std::string type = opt.count("type") && !opt["type"].empty() ? opt["type"] : "rsa";
       KeyPairPem pair =
-          create_named_key(clip_runes(common, 64), clip_runes(realm_for_cert, 64), realm_for_cert, days, bits);
+          create_typed_key(type, clip_runes(common, 64), clip_runes(realm_for_cert, 64), realm_for_cert, days, bits);
       write_file_mode(key, pair.private_key_pem, 0600);
       write_file_mode(cert, pair.certificate_pem, 0644);
       std::cout << "Wrote the private key  " << key << " (mode 600)\n";

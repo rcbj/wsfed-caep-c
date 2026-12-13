@@ -141,7 +141,7 @@ RelyingParty::LoginResult validate_token(const std::string &wresult, TokenIn ctx
       fail("decryption", "the assertion is encrypted, and this relying party has no privateKey to decrypt it with");
     }
     encrypted = true;
-    std::string plain = decrypt_element(token, ctx.decryption_key->key);
+    std::string plain = decrypt_element(token, ctx.decryption_key->key, ctx.allow_cbc);
     decrypted_doc = parse_xml(plain, "the decrypted assertion");
     assert_unique_ids(decrypted_doc.root());
     assertion = decrypted_doc.root();
@@ -184,7 +184,7 @@ RelyingParty::LoginResult validate_token(const std::string &wresult, TokenIn ctx
     if (!ctx.decryption_key) {
       fail("decryption", "the NameID is encrypted, and this relying party has no privateKey to decrypt it with");
     }
-    std::string plain = decrypt_element(encrypted_id, ctx.decryption_key->key);
+    std::string plain = decrypt_element(encrypted_id, ctx.decryption_key->key, ctx.allow_cbc);
     name_doc = parse_xml(plain, "the decrypted NameID");
     name_id = name_doc.root();
     if (!is_el(name_id, NS_SAML, "NameID")) fail("validation", "the EncryptedID does not hold a NameID");
@@ -307,7 +307,7 @@ RelyingParty::LoginResult validate_token(const std::string &wresult, TokenIn ctx
       if (!ctx.decryption_key) {
         fail("decryption", "an attribute is encrypted, and this relying party has no privateKey to decrypt it with");
       }
-      std::string plain = decrypt_element(encrypted_attr, ctx.decryption_key->key);
+      std::string plain = decrypt_element(encrypted_attr, ctx.decryption_key->key, ctx.allow_cbc);
       held.push_back(parse_xml(plain, "the decrypted attribute"));
       xmlNodePtr element = held.back().root();
       if (!is_el(element, NS_SAML, "Attribute")) fail("validation", "an EncryptedAttribute does not hold an Attribute");

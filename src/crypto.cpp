@@ -83,10 +83,8 @@ std::shared_ptr<PKey> load_private_key(const std::string &pem) {
     std::string detail = ossl_error();
     fail("config", "the private key or certificate cannot be read: " + detail);
   }
-  if (!EVP_PKEY_is_a(key, "RSA")) {
-    EVP_PKEY_free(key);
-    fail("config", "the private key is not RSA; an RSA key is required");
-  }
+  // Which key types decrypt is xmlenc::check_decryption_key's rule (RSA of 2048 bits or
+  // more, EC P-256/384/521, ML-KEM), applied where the configuration is read.
   return std::make_shared<PKey>(key);
 }
 
@@ -148,21 +146,48 @@ std::string cert_common_name(X509 *cert) {
   return out;
 }
 
+const std::vector<std::string> &key_types() {
+  static const std::vector<std::string> types = {"rsa", "ec-p256", "ec-p384", "ec-p521", "ml-kem-512", "ml-kem-768", "ml-kem-1024"};
+  return types;
+}
+
+static EVP_PKEY *generate_key(const std::string &type, int bits) {
+  const char *name = nullptr;
+  const char *group = nullptr;
+  if (type == "rsa") name = "RSA";
+  else if (type == "ec-p256") name = "EC", group = "P-256";
+  else if (type == "ec-p384") name = "EC", group = "P-384";
+  else if (type == "ec-p521") name = "EC", group = "P-521";
+  else if (type == "ml-kem-512") name = "ML-KEM-512";
+  else if (type == "ml-kem-768") name = "ML-KEM-768";
+  else if (type == "ml-kem-1024") name = "ML-KEM-1024";
+  else fail("config", "the key type " + type + " is not rsa, ec-p256, ec-p384, ec-p521, ml-kem-512, ml-kem-768 or ml-kem-1024");
+  if (type == "rsa" && bits < 2048) fail("config", "an RSA key of " + std::to_string(bits) + " bits is too small; 2048 or more is required");
+  EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_from_name(nullptr, name, nullptr);
+  bool ok = kctx && EVP_PKEY_keygen_init(kctx) > 0;
+  if (ok && type == "rsa") ok = EVP_PKEY_CTX_set_rsa_keygen_bits(kctx, bits) > 0;
+  if (ok && group) ok = EVP_PKEY_CTX_set_group_name(kctx, group) > 0;
+  EVP_PKEY *pkey = nullptr;
+  if (ok) ok = EVP_PKEY_keygen(kctx, &pkey) > 0;
+  if (kctx) EVP_PKEY_CTX_free(kctx);
+  if (!ok) fail("config", "a key could not be generated");
+  return pkey;
+}
+
 KeyPairPem create_named_key(const std::string &common_name, const std::string &organizational_unit,
+                            const std::string &san_uri, int days, int bits) {
+  return create_typed_key("rsa", common_name, organizational_unit, san_uri, days, bits);
+}
+
+KeyPairPem create_typed_key(const std::string &type, const std::string &common_name, const std::string &organizational_unit,
                             const std::string &san_uri, int days, int bits) {
   if (days <= 0) days = 1095;
   if (bits == 0) bits = 3072;
-  EVP_PKEY_CTX *kctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
-  if (!kctx || EVP_PKEY_keygen_init(kctx) <= 0 || EVP_PKEY_CTX_set_rsa_keygen_bits(kctx, bits) <= 0) {
-    if (kctx) EVP_PKEY_CTX_free(kctx);
-    fail("config", "a key could not be generated");
-  }
-  EVP_PKEY *pkey = nullptr;
-  if (EVP_PKEY_keygen(kctx, &pkey) <= 0) {
-    EVP_PKEY_CTX_free(kctx);
-    fail("config", "a key could not be generated");
-  }
-  EVP_PKEY_CTX_free(kctx);
+  EVP_PKEY *pkey = generate_key(type, bits);
+  bool kem = type.rfind("ml-kem-", 0) == 0;
+  // An ML-KEM key cannot sign its own certificate: a P-256 key made here and then
+  // discarded issues it. The relying party's metadata publishes only its public key.
+  EVP_PKEY *issuer = kem ? generate_key("ec-p256", 0) : nullptr;
 
   X509 *cert = X509_new();
   X509_set_version(cert, 2);
@@ -196,16 +221,17 @@ KeyPairPem create_named_key(const std::string &common_name, const std::string &o
                              static_cast<int>(common_name.size()), -1, 0);
   X509_set_issuer_name(cert, name);
 
-  unsigned char *pkcs1 = nullptr;
-  int pkcs1_len = i2d_PublicKey(pkey, &pkcs1);
-  if (pkcs1_len <= 0 || !pkcs1) {
+  // The subject key identifier: SHA-1 of the subjectPublicKey bit string (for RSA, the
+  // PKCS#1 public key), RFC 5280 section 4.2.1.2 method (1).
+  ASN1_BIT_STRING *spk = X509_get0_pubkey_bitstr(cert);
+  if (!spk) {
     X509_free(cert);
     EVP_PKEY_free(pkey);
+    EVP_PKEY_free(issuer);
     fail("config", "a key could not be generated");
   }
   unsigned char ski[SHA_DIGEST_LENGTH];
-  SHA1(pkcs1, static_cast<size_t>(pkcs1_len), ski);
-  OPENSSL_free(pkcs1);
+  SHA1(spk->data, static_cast<size_t>(spk->length), ski);
 
   ASN1_OCTET_STRING *oct = ASN1_OCTET_STRING_new();
   ASN1_OCTET_STRING_set(oct, ski, SHA_DIGEST_LENGTH);
@@ -213,12 +239,14 @@ KeyPairPem create_named_key(const std::string &common_name, const std::string &o
   X509_add_ext(cert, skid, -1);
   X509_EXTENSION_free(skid);
 
-  AUTHORITY_KEYID *akid = AUTHORITY_KEYID_new();
-  akid->keyid = ASN1_OCTET_STRING_dup(oct);
-  X509_EXTENSION *ak = X509V3_EXT_i2d(NID_authority_key_identifier, 0, akid);
-  X509_add_ext(cert, ak, -1);
-  X509_EXTENSION_free(ak);
-  AUTHORITY_KEYID_free(akid);
+  if (!kem) {
+    AUTHORITY_KEYID *akid = AUTHORITY_KEYID_new();
+    akid->keyid = ASN1_OCTET_STRING_dup(oct);
+    X509_EXTENSION *ak = X509V3_EXT_i2d(NID_authority_key_identifier, 0, akid);
+    X509_add_ext(cert, ak, -1);
+    X509_EXTENSION_free(ak);
+    AUTHORITY_KEYID_free(akid);
+  }
   ASN1_OCTET_STRING_free(oct);
 
   X509V3_CTX v3;
@@ -228,7 +256,8 @@ KeyPairPem create_named_key(const std::string &common_name, const std::string &o
     X509_add_ext(cert, bc, -1);
     X509_EXTENSION_free(bc);
   }
-  X509_EXTENSION *ku = X509V3_EXT_conf_nid(nullptr, &v3, NID_key_usage, "critical,digitalSignature,keyEncipherment");
+  const char *usage = kem ? "critical,keyEncipherment" : type == "rsa" ? "critical,digitalSignature,keyEncipherment" : "critical,digitalSignature,keyAgreement";
+  X509_EXTENSION *ku = X509V3_EXT_conf_nid(nullptr, &v3, NID_key_usage, usage);
   if (ku) {
     X509_add_ext(cert, ku, -1);
     X509_EXTENSION_free(ku);
@@ -248,7 +277,9 @@ KeyPairPem create_named_key(const std::string &common_name, const std::string &o
     sk_GENERAL_NAME_pop_free(names, GENERAL_NAME_free);
   }
 
-  if (X509_sign(cert, pkey, EVP_sha256()) == 0) {
+  int signed_ok = X509_sign(cert, issuer ? issuer : pkey, EVP_sha256());
+  EVP_PKEY_free(issuer);
+  if (signed_ok == 0) {
     X509_free(cert);
     EVP_PKEY_free(pkey);
     fail("config", "a key could not be generated");
@@ -332,85 +363,6 @@ bool rsa_verify_pss(EVP_PKEY *key, const EVP_MD *md, const unsigned char *digest
   int rc = EVP_PKEY_verify(ctx, sig, slen, digest, dlen);
   EVP_PKEY_CTX_free(ctx);
   return rc == 1;
-}
-
-std::vector<unsigned char> rsa_oaep_decrypt(EVP_PKEY *key, const std::string &hash_name, const unsigned char *in,
-                                            size_t len) {
-  const EVP_MD *md = md_by_name(hash_name);
-  EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(key, nullptr);
-  if (!ctx || EVP_PKEY_decrypt_init(ctx) <= 0 || EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_OAEP_PADDING) <= 0 ||
-      EVP_PKEY_CTX_set_rsa_oaep_md(ctx, md) <= 0 || EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, md) <= 0) {
-    if (ctx) EVP_PKEY_CTX_free(ctx);
-    fail("decryption", "the content key could not be unwrapped with this relying party's key");
-  }
-  size_t outlen = 0;
-  if (EVP_PKEY_decrypt(ctx, nullptr, &outlen, in, len) <= 0) {
-    EVP_PKEY_CTX_free(ctx);
-    fail("decryption", "the content key could not be unwrapped with this relying party's key");
-  }
-  std::vector<unsigned char> out(outlen);
-  if (EVP_PKEY_decrypt(ctx, out.data(), &outlen, in, len) <= 0) {
-    EVP_PKEY_CTX_free(ctx);
-    fail("decryption", "the content key could not be unwrapped with this relying party's key");
-  }
-  out.resize(outlen);
-  EVP_PKEY_CTX_free(ctx);
-  return out;
-}
-
-std::string aes_gcm_decrypt(const unsigned char *key, size_t key_len, const unsigned char *raw, size_t raw_len) {
-  if (raw_len < 12 + 16) fail("decryption", "the ciphertext is too short");
-  const EVP_CIPHER *cipher = key_len == 16 ? EVP_aes_128_gcm() : key_len == 24 ? EVP_aes_192_gcm() : EVP_aes_256_gcm();
-  if ((key_len == 16 && cipher) || key_len == 24 || key_len == 32) {
-  } else {
-    fail("decryption", "the content could not be decrypted");
-  }
-  if (key_len == 16) cipher = EVP_aes_128_gcm();
-  else if (key_len == 24) cipher = EVP_aes_192_gcm();
-  else if (key_len == 32) cipher = EVP_aes_256_gcm();
-  else fail("decryption", "the content could not be decrypted");
-  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-  std::string plain;
-  bool ok = ctx && EVP_DecryptInit_ex(ctx, cipher, nullptr, nullptr, nullptr) == 1 &&
-            EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1 &&
-            EVP_DecryptInit_ex(ctx, nullptr, nullptr, key, raw) == 1;
-  size_t ct_len = raw_len - 12 - 16;
-  const unsigned char *ct = raw + 12;
-  const unsigned char *tag = raw + raw_len - 16;
-  std::vector<unsigned char> out(ct_len);
-  int len = 0;
-  int final_len = 0;
-  ok = ok && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, const_cast<unsigned char *>(tag)) == 1 &&
-       EVP_DecryptUpdate(ctx, out.data(), &len, ct, static_cast<int>(ct_len)) == 1 &&
-       EVP_DecryptFinal_ex(ctx, out.data() + len, &final_len) == 1;
-  if (ctx) EVP_CIPHER_CTX_free(ctx);
-  if (!ok) fail("decryption", "the content could not be decrypted");
-  return std::string(reinterpret_cast<char *>(out.data()), static_cast<size_t>(len + final_len));
-}
-
-std::string aes_cbc_decrypt(const unsigned char *key, size_t key_len, const unsigned char *raw, size_t raw_len) {
-  if (raw_len < 32 || raw_len % 16 != 0) fail("decryption", "the ciphertext is not a whole number of blocks");
-  const EVP_CIPHER *cipher = nullptr;
-  if (key_len == 16) cipher = EVP_aes_128_cbc();
-  else if (key_len == 24) cipher = EVP_aes_192_cbc();
-  else if (key_len == 32) cipher = EVP_aes_256_cbc();
-  else fail("decryption", "the content could not be decrypted");
-  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-  size_t ct_len = raw_len - 16;
-  std::vector<unsigned char> out(ct_len + 16);
-  int len = 0;
-  int final_len = 0;
-  bool ok = ctx && EVP_DecryptInit_ex(ctx, cipher, nullptr, key, raw) == 1 &&
-            EVP_CIPHER_CTX_set_padding(ctx, 0) == 1 &&
-            EVP_DecryptUpdate(ctx, out.data(), &len, raw + 16, static_cast<int>(ct_len)) == 1 &&
-            EVP_DecryptFinal_ex(ctx, out.data() + len, &final_len) == 1;
-  if (ctx) EVP_CIPHER_CTX_free(ctx);
-  if (!ok) fail("decryption", "the content could not be decrypted");
-  size_t total = static_cast<size_t>(len + final_len);
-  if (total == 0) fail("decryption", "the decrypted content is not padded as XML Encryption pads it");
-  unsigned pad = out[total - 1];
-  if (pad < 1 || pad > 16) fail("decryption", "the decrypted content is not padded as XML Encryption pads it");
-  return std::string(reinterpret_cast<char *>(out.data()), total - pad);
 }
 
 EVP_PKEY *jwk_public(const Json &jwk) {
