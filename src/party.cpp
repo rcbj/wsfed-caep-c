@@ -187,6 +187,7 @@ RelyingParty::LoginResult RelyingParty::HandleReply(const std::string &method, c
   ctx.decryption_key = impl_->config.private_key;
   ctx.clock_skew_ms = impl_->config.view.clock_skew_ms;
   ctx.want_encrypted = impl_->config.view.want_assertions_encrypted;
+  ctx.allow_cbc = impl_->config.allow_cbc;
   ctx.replay = &impl_->replay;
   if (has_id) {
     bool ok = false;
@@ -222,7 +223,8 @@ bool RelyingParty::IsSignOutCleanup(const std::string &method, const std::string
 }
 
 std::string RelyingParty::Metadata() const {
-  return write_rp_metadata(impl_->config.view.realm, impl_->config.view.reply_url, impl_->config.certificate_pem);
+  return write_rp_metadata(impl_->config.view.realm, impl_->config.view.reply_url, impl_->config.certificate_pem,
+                           impl_->config.private_key ? impl_->config.private_key->key : nullptr, impl_->config.allow_cbc);
 }
 
 const Resolved &RelyingParty::config() const { return impl_->config.view; }

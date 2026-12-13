@@ -71,6 +71,7 @@ struct FullConfig {
   std::string certificate_pem;
   std::shared_ptr<PKey> private_key;
   std::shared_ptr<Cert> certificate;
+  bool allow_cbc = false;
   bool has_pep = false;
   Json pep_section;
   std::string ssf_client_cert_pem;
@@ -97,7 +98,9 @@ struct IdpInfo {
 };
 
 IdpInfo read_idp_metadata(const std::string &xml, const std::string &entity_id);
-std::string write_rp_metadata(const std::string &realm, const std::string &reply, const std::string &cert_pem);
+// RP metadata: the encryption certificate, and EncryptionMethod exactly what is accepted
+// for its key type (content ciphers, CBC only with allow_cbc).
+std::string write_rp_metadata(const std::string &realm, const std::string &reply, const std::string &cert_pem, EVP_PKEY *key, bool allow_cbc);
 
 class ReplayCache {
  public:
@@ -118,6 +121,7 @@ struct TokenIn {
   std::shared_ptr<PKey> decryption_key;
   int clock_skew_ms = 60000;
   bool want_encrypted = false;
+  bool allow_cbc = false;
   ReplayCache *replay = nullptr;
 };
 
@@ -126,7 +130,9 @@ RelyingParty::LoginResult validate_token(const std::string &wresult, TokenIn ctx
 std::string sign_enveloped(const std::string &xml, const std::string &element_id, const std::string &key_pem,
                            const std::string &cert_pem);
 std::string verify_signed(xmlNodePtr el, const std::vector<std::shared_ptr<Cert>> &certs, const std::string &what);
-std::string decrypt_element(xmlNodePtr encrypted, EVP_PKEY *key);
+// Decrypts an EncryptedAssertion / EncryptedData / EncryptedID / EncryptedAttribute with
+// the relying party key (RSA, EC or ML-KEM); AES-CBC only with allow_cbc.
+std::string decrypt_element(xmlNodePtr encrypted, EVP_PKEY *key, bool allow_cbc);
 std::vector<unsigned char> hash_data_md(const EVP_MD *md, const std::string &data);
 
 }  // namespace iya::wsfed

@@ -239,6 +239,9 @@ std::string sign_enveloped(const std::string &xml, const std::string &element_id
   std::string info = canonicalize(signed_info, EXC_C14N, "", false);
   auto hashed = sha256_bytes(info);
   auto key = load_private_key(key_pem);
+  // rsa-sha256 is the one method written above: an RSA key of 2048 bits or more.
+  if (!EVP_PKEY_is_a(key->key, "RSA")) fail("config", "the private key is not RSA; SignEnveloped signs rsa-sha256 only");
+  if (EVP_PKEY_get_bits(key->key) < 2048) fail("config", "the RSA key is " + std::to_string(EVP_PKEY_get_bits(key->key)) + " bits; 2048 or more is required");
   auto raw = rsa_sign_pkcs1(key->key, EVP_sha256(), hashed.data(), hashed.size());
   xmlNodePtr value = one_child(sig, NS_DS, "SignatureValue");
   xmlNodeSetContent(value, BAD_CAST b64_encode(raw.data(), raw.size()).c_str());

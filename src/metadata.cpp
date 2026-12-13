@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "detail.hpp"
+#include "xmlenc.hpp"
 
 namespace iya::wsfed {
 namespace {
@@ -149,17 +150,16 @@ IdpInfo read_idp_metadata(const std::string &xml, const std::string &entity_id) 
   return info;
 }
 
-std::string write_rp_metadata(const std::string &realm, const std::string &reply, const std::string &cert_pem) {
-  static const char *methods[] = {
-      "http://www.w3.org/2009/xmlenc11#aes256-gcm",
-      "http://www.w3.org/2009/xmlenc11#aes128-gcm",
-      "http://www.w3.org/2009/xmlenc11#rsa-oaep",
-      "http://www.w3.org/2001/04/xmlenc#rsa-oaep-mgf1p",
-  };
+std::string write_rp_metadata(const std::string &realm, const std::string &reply, const std::string &cert_pem, EVP_PKEY *private_key,
+                              bool allow_cbc) {
   std::string key;
-  if (!cert_pem.empty()) {
+  if (!cert_pem.empty() && private_key) {
+    // Exactly what decrypt_element accepts with this key: the content ciphers, then the
+    // key management of the key's type (RSA-OAEP; ECDH-ES with kw-aes256; ML-KEM).
     std::string method_xml;
-    for (const char *method : methods) method_xml += "\n      <md:EncryptionMethod Algorithm=\"" + std::string(method) + "\"/>";
+    for (const auto &method : xmlenc::content_ciphers(allow_cbc)) method_xml += "\n      <md:EncryptionMethod Algorithm=\"" + method + "\"/>";
+    for (const auto &method : xmlenc::key_management_for(private_key))
+      method_xml += "\n      <md:EncryptionMethod Algorithm=\"" + method + "\"/>";
     key = "    <md:KeyDescriptor use=\"encryption\">\n      <ds:KeyInfo><ds:X509Data><ds:X509Certificate>" + pem_body(cert_pem) +
           "</ds:X509Certificate></ds:X509Data></ds:KeyInfo>" + method_xml + "\n    </md:KeyDescriptor>\n";
   }

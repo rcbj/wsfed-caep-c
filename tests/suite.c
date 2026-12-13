@@ -675,6 +675,9 @@ static void TestReplay(void) {
 static void TestDecryptsEncryptedAssertions(void) {
   char *json = cfg_json(NULL, 1, NULL);
   iya_wsfed_party *party = must_party(json);
+  /* AES-CBC (unauthenticated) only with allowCbcEncryption. */
+  char *cbc_json = cfg_json(NULL, 1, "\"allowCbcEncryption\":true");
+  iya_wsfed_party *cbc_party = must_party(cbc_json);
   const char *ciphers[] = {"aes-256-gcm", "aes-128-cbc"};
   for (int i = 0; i < 2; i++) {
     char *signed_xml = signed_assertion(NULL, NULL, 0);
@@ -682,7 +685,10 @@ static void TestDecryptsEncryptedAssertions(void) {
     free(signed_xml);
     char *result = wresult_xml(enc, NULL, NULL, NULL, 0, 0);
     free(enc);
-    iya_wsfed_login *who = post_id(party, result, "_r");
+    if (i == 1) {
+      expect_submit(party, result, "id=_r", ids_r, 1, "decryption", "allowCbcEncryption");
+    }
+    iya_wsfed_login *who = post_id(i == 1 ? cbc_party : party, result, "_r");
     if (strcmp(iya_wsfed_login_name_id(who), "alice-1234") != 0 || !iya_wsfed_login_encrypted(who)) die(ciphers[i]);
     iya_wsfed_login_free(who);
     free(result);
@@ -696,6 +702,8 @@ static void TestDecryptsEncryptedAssertions(void) {
   if (!iya_wsfed_login_encrypted(who)) die("expected encrypted");
   iya_wsfed_login_free(who);
   free(result);
+  iya_wsfed_party_free(cbc_party);
+  free(cbc_json);
   iya_wsfed_party_free(party);
   free(json);
 }
