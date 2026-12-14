@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "detail.hpp"
+#include "xmlenc.hpp"
 
 #include <cstdlib>
 
@@ -117,9 +118,19 @@ FullConfig resolve_config_json(const Json &config, const std::string &base_in) {
     out.private_key = load_private_key(out.private_key_pem);
     out.certificate = load_certificate(out.certificate_pem);
     if (!key_matches(*out.private_key, *out.certificate)) fail("config", "the certificate is not for the private key");
+    try {
+      xmlenc::check_decryption_key(out.private_key->key);
+    } catch (const xmlenc::Error &e) {
+      fail("config", std::string("privateKey: ") + e.what());
+    }
     out.view.has_private_key = true;
   } else if (out.view.want_assertions_encrypted) {
     fail("config", "wantAssertionsEncrypted needs privateKey and certificate: the assertion is encrypted to them");
+  }
+  const Json *cbc = config.get("allowCbcEncryption");
+  if (config.has("allowCbcEncryption") && cbc && cbc->type != Json::Null) {
+    if (cbc->type != Json::Bool) fail("config", "allowCbcEncryption must be true or false");
+    out.allow_cbc = cbc->b;
   }
   const Json *ca = config.get("idpCa");
   if (ca && ca->type == Json::String && !ca->text.empty()) {

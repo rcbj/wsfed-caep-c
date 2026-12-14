@@ -60,6 +60,12 @@ KeyPairPem CreateSelfSignedKeyPair(const std::string &common_name, int days, int
 std::string SignEnveloped(const std::string &xml, const std::string &element_id,
                           const std::string &key_pem, const std::string &cert_pem);
 
+// Verifies the enveloped XML Signature on xml's document element (a SAML 2.0
+// assertion, the token WS-Federation carries) against cert_pem, the identity
+// provider's certificate, exactly as a sign-in response's assertion is checked.
+// Throws failure "signature" when it does not verify; returns when it does.
+void VerifyEnveloped(const std::string &xml, const std::string &cert_pem);
+
 inline constexpr const char *kStatusSuccess = "urn:oasis:names:tc:SAML:2.0:status:Success";
 inline constexpr const char *kRsaSha256 = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
 inline constexpr const char *kDefaultSubjectAttribute =

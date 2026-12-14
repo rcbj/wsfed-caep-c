@@ -28,7 +28,8 @@ option(IYA_WSFED_PEP "Build the embedded iya-sts PEP (fetches iya-pep-c at a pin
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-find_package(OpenSSL REQUIRED)
+# 3.5: ML-DSA, SLH-DSA and the message signature API (src/sigalg.cpp).
+find_package(OpenSSL 3.5 REQUIRED)
 find_package(Threads REQUIRED)
 find_package(LibXml2 REQUIRED)
 
@@ -40,7 +41,7 @@ if(IYA_WSFED_PEP)
   include(FetchContent)
   FetchContent_Declare(iya_pep
     GIT_REPOSITORY https://github.com/rcbj/iya-pep-c.git
-    GIT_TAG 1d6a8a2875267c1f3df0e2bca970963ca261f9c6)
+    GIT_TAG 31cf567c38acb220a7768c2dda0df8b81fb196f7)
   set(IYA_PEP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(iya_pep)
   set(IYA_WSFED_HAS_PEP 1)
@@ -59,7 +60,9 @@ add_library(iya_wsfed
   src/config.cpp
   src/metadata.cpp
   src/signature.cpp
+  src/sigalg.cpp
   src/encryption.cpp
+  src/xmlenc.cpp
   src/token.cpp
   src/party.cpp
   src/ssf.cpp
@@ -222,7 +225,44 @@ foreach(case ${CONCURRENCY_CASES})
   set_tests_properties(${case} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 120)
 endforeach()
 add_test(NAME CppSmoke COMMAND wsfed_cpp_smoke)
+# The signature interop vectors (tests/vectors, made by iya-sts's signer) through
+# VerifyCompactJws and VerifyEnveloped.
+add_executable(wsfed_sig_vectors tests/sig_vectors.cpp)
+target_include_directories(wsfed_sig_vectors PRIVATE src tests)
+target_compile_definitions(wsfed_sig_vectors PRIVATE SIG_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors")
+target_link_libraries(wsfed_sig_vectors PRIVATE iya_wsfed OpenSSL::Crypto)
+set(SIG_VECTOR_CASES
+  TestEveryValidJwsVectorVerifies
+  TestEveryInvalidJwsVectorIsRefused
+  TestHmacVectorsAreRefusedAsSecurityEventTokens
+  TestTheAlgorithmNamedEd25519Verifies
+  TestEveryListedAlgorithmHasAPassingVector
+  TestEdDSACurveComesFromTheKey
+  TestAnAkpKeyMustNameItsAlgorithm
+  TestEveryValidXmlVectorVerifies
+  TestEveryInvalidXmlVectorIsRefused
+  TestXmlEcdsaAcceptsDerAsWellAsRaw)
+foreach(case ${SIG_VECTOR_CASES})
+  add_test(NAME ${case} COMMAND wsfed_sig_vectors ${case})
+endforeach()
 set_tests_properties(CppSmoke PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+# What the relying party decrypts: tests/vectors/outbound/xmlenc (made by iya-sts's
+# encryption code), CBC, the metadata and the key rules (tests/outbound.cpp).
+add_executable(wsfed_outbound tests/outbound.cpp)
+target_include_directories(wsfed_outbound PRIVATE src tests)
+target_compile_definitions(wsfed_outbound PRIVATE OUTBOUND_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/outbound")
+target_link_libraries(wsfed_outbound PRIVATE iya_wsfed OpenSSL::Crypto)
+set(OUTBOUND_CASES
+  TestEveryXmlencVectorDecrypts
+  TestEveryXmlencVectorFailsWithTheOneError
+  TestCbcNeedsTheOptInAndUsesXmlEncPadding
+  TestEveryDecryptedAlgorithmHasAPassingCase
+  TestErrorsNameNoOtherRuntime
+  TestKeyRulesAndGeneration
+  TestMetadataAdvertisesWhatIsAccepted)
+foreach(case ${OUTBOUND_CASES})
+  add_test(NAME ${case} COMMAND wsfed_outbound ${case})
+endforeach()
 if(IYA_WSFED_PEP)
 add_executable(wsfed_pep_tests tests/pep_tests.cpp)
 target_link_libraries(wsfed_pep_tests PRIVATE iya_wsfed_demo iya_wsfed OpenSSL::Crypto)

@@ -396,37 +396,34 @@ JwsVerified VerifyCompactJws(const std::string &token, const std::string &keys_j
   }
   if (header.type != Json::Object || payload.type != Json::Object) fail("signature", "the SET's header or payload is not JSON");
   std::string alg = string_of(header.get("alg"));
-  static const char *supported =
-      "RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, EdDSA, Ed25519";
-  auto known = event_map();
-  (void)known;
-  bool supported_alg = alg == "RS256" || alg == "RS384" || alg == "RS512" || alg == "PS256" || alg == "PS384" ||
-                       alg == "PS512" || alg == "ES256" || alg == "ES384" || alg == "ES512" || alg == "EdDSA" ||
-                       alg == "Ed25519";
-  if (!supported_alg) {
+  std::string kty = sigalg::jws_kty(alg);
+  if (kty.empty()) {
     std::string shown = alg.empty() ? "(no alg)" : alg;
-    fail("signature", "the SET is signed with " + shown + ", which this receiver does not verify (" + supported + ")");
+    fail("signature", "the SET is signed with " + shown + ", which this receiver does not verify (" +
+                          sigalg::jws_algorithm_list() + ")");
   }
   if (header.has("crit") && header.get("crit") && header.get("crit")->type != Json::Null) {
     fail("signature", "the SET's header has a crit member this receiver does not understand");
   }
   std::string kid = string_of(header.get("kid"));
-  std::string kty = (alg[0] == 'R' || alg[0] == 'P') ? "RSA" : (alg[0] == 'E' && alg != "EdDSA" && alg != "Ed25519") ? "EC" : "OKP";
-  if (alg == "EdDSA" || alg == "Ed25519") kty = "OKP";
   Json keys = parse_json(keys_json.empty() ? "{\"keys\":[]}" : keys_json);
   const Json *list = keys.type == Json::Array ? &keys : keys.get("keys");
-  if (keys.type == Json::Object && !list) list = nullptr;
-  std::vector<const Json *> candidates;
+  std::vector<sigalg::Jwk> candidates;
   if (list && list->type == Json::Array) {
     for (const auto &key : list->arr) {
       if (key.type != Json::Object) continue;
-      if (!kid.empty() && string_of(key.get("kid")) != kid) continue;
-      if (string_of(key.get("kty")) != kty) continue;
-      std::string use = string_of(key.get("use"));
-      if (!use.empty() && use != "sig") continue;
-      std::string key_alg = string_of(key.get("alg"));
-      if (!key_alg.empty() && key_alg != alg) continue;
-      candidates.push_back(&key);
+      sigalg::Jwk jwk;
+      jwk.kid = string_of(key.get("kid"));
+      jwk.kty = string_of(key.get("kty"));
+      jwk.crv = string_of(key.get("crv"));
+      jwk.alg = string_of(key.get("alg"));
+      jwk.use = string_of(key.get("use"));
+      jwk.x = string_of(key.get("x"));
+      jwk.y = string_of(key.get("y"));
+      jwk.n = string_of(key.get("n"));
+      jwk.e = string_of(key.get("e"));
+      jwk.pub = string_of(key.get("pub"));
+      if (sigalg::jwk_applies(alg, kid, jwk)) candidates.push_back(std::move(jwk));
     }
   }
   if (candidates.empty()) {
@@ -436,16 +433,12 @@ JwsVerified VerifyCompactJws(const std::string &token, const std::string &keys_j
   std::string data = parts[0] + "." + parts[1];
   auto signature = b64_decode(parts[2], true);
   bool ok = false;
-  for (const Json *jwk : candidates) {
-    EVP_PKEY *key = nullptr;
+  for (const auto &jwk : candidates) {
     try {
-      key = jwk_public(*jwk);
-    } catch (const failure &) {
-      continue;
+      ok = sigalg::verify_jws(alg, jwk, data, signature.data(), signature.size());
+    } catch (const sigalg::Unavailable &unavailable) {
+      fail("signature", std::string("the SET cannot be verified: ") + unavailable.what());
     }
-    if (!key) continue;
-    ok = jws_verify_key(key, alg, data, signature);
-    EVP_PKEY_free(key);
     if (ok) break;
   }
   if (!ok) fail("signature", "the SET's signature does not verify against the transmitter's keys");
