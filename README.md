@@ -6,6 +6,11 @@ The library accepts SAML 2.0 bearer assertions, reads identity-provider federati
 
 Version 0.1.4. License: MIT. `develop` and `main` are the same commit when this tree is published.
 
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## Call surfaces
 
 C++:
