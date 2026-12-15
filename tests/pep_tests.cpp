@@ -632,7 +632,7 @@ void test_pep_status_needs_a_sign_in(const Fixture &fixture) {
   expect(anonymous.status == 401, "/pep-status is 401 without a sign-in");
   expect(anonymous.body.find("assertion") == std::string::npos && anonymous.body.find("{") == std::string::npos,
          "a 401 carries no status");
-  auto forged = app.Handle("GET", "/pep-status", {{"cookie", "sid=not-a-session"}}, "");
+  auto forged = app.Handle("GET", "/pep-status", {{"cookie", "wsfed_caep_c_sid=not-a-session"}}, "");
   expect(forged.status == 401, "/pep-status is 401 for a cookie that names no session");
   app.Close();
 }
