@@ -730,16 +730,16 @@ std::string form(const std::string &wresult, const std::string &wctx) {
 std::string demo_sign_in(DemoApp &app, const Federation &fed, const std::string &user) {
   auto login = app.Handle("GET", "/login", {}, "");
   Expect(login.status == 302, "login redirects");
-  std::string pending = cookie_of(login.headers, "wsfed_pending");
+  std::string pending = cookie_of(login.headers, "wsfed_caep_c_pending");
   std::string wctx = query_get(header_of(login.headers, "location"), "wctx");
   Expect(!pending.empty() && !wctx.empty(), "login sets the pending cookie and wctx");
   auto reply = app.Handle("POST", "/wsfed",
-                          {{"cookie", "wsfed_pending=" + pending}, {"content-type", "application/x-www-form-urlencoded"}},
+                          {{"cookie", "wsfed_caep_c_pending=" + pending}, {"content-type", "application/x-www-form-urlencoded"}},
                           form(fed.wresult(user), wctx));
   Expect(reply.status == 303, "the reply signs in " + user + ": " + std::to_string(reply.status) + " " + Clip(reply.body));
-  std::string sid = cookie_of(reply.headers, "sid");
+  std::string sid = cookie_of(reply.headers, "wsfed_caep_c_sid");
   Expect(!sid.empty(), "the reply sets sid");
-  return "sid=" + sid;
+  return "wsfed_caep_c_sid=" + sid;
 }
 
 DemoApp::Handled Call(DemoApp &app, const std::string &method, const std::string &target, const std::string &cookie) {
