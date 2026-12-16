@@ -411,20 +411,20 @@ std::string form(const std::string &wresult, const std::string &wctx) {
   return "wa=wsignin1.0&wresult=" + query_escape(wresult) + "&wctx=" + query_escape(wctx);
 }
 
-// Signs user in to the demo in process; returns the browser's "sid=..." cookie.
+// Signs user in to the demo in process; returns the browser's "wsfed_caep_c_sid=..." cookie.
 std::string demo_sign_in(DemoApp &app, const Federation &fed, const std::string &user) {
   auto login = app.Handle("GET", "/login", {}, "");
   expect(login.status == 302, "login redirects");
-  std::string pending = cookie_of(login.headers, "wsfed_pending");
+  std::string pending = cookie_of(login.headers, "wsfed_caep_c_pending");
   std::string wctx = query_get(header_of(login.headers, "location"), "wctx");
   expect(!pending.empty() && !wctx.empty(), "login sets the pending cookie and wctx");
   auto reply = app.Handle("POST", "/wsfed",
-                          {{"cookie", "wsfed_pending=" + pending}, {"content-type", "application/x-www-form-urlencoded"}},
+                          {{"cookie", "wsfed_caep_c_pending=" + pending}, {"content-type", "application/x-www-form-urlencoded"}},
                           form(fed.wresult(user), wctx));
   expect(reply.status == 303, "the reply signs in " + user + ": " + std::to_string(reply.status) + " " + reply.body);
-  std::string sid = cookie_of(reply.headers, "sid");
+  std::string sid = cookie_of(reply.headers, "wsfed_caep_c_sid");
   expect(!sid.empty(), "the reply sets sid");
-  return "sid=" + sid;
+  return "wsfed_caep_c_sid=" + sid;
 }
 
 std::string demo_status(DemoApp &app, const std::string &cookie) {
@@ -742,15 +742,15 @@ void concurrency_demo_serves_users_in_parallel() {
     std::string user = "user-" + std::to_string(i);
     gate.arrive();
     HttpResponse login = iya::wsfed::HttpRequest("GET", base + "/login", "", "", "");
-    std::string pending = cookie_of(login.headers, "wsfed_pending");
+    std::string pending = cookie_of(login.headers, "wsfed_caep_c_pending");
     std::string wctx = query_get(header_of(login.headers, "location"), "wctx");
     HttpResponse reply = iya::wsfed::HttpRequest("POST", base + "/wsfed", "application/x-www-form-urlencoded",
-                                                 form(results[i], wctx), "wsfed_pending=" + pending);
+                                                 form(results[i], wctx), "wsfed_caep_c_pending=" + pending);
     if (reply.status != 303) {
       wrong++;
       return;
     }
-    cookies[i] = "sid=" + cookie_of(reply.headers, "sid");
+    cookies[i] = "wsfed_caep_c_sid=" + cookie_of(reply.headers, "wsfed_caep_c_sid");
     for (int n = 0; n < 5; n++) {
       HttpResponse home = iya::wsfed::HttpRequest("GET", base + "/", "", "", cookies[i]);
       if (home.body.find("Signed in as <strong>" + user + "</strong>") == std::string::npos) wrong++;

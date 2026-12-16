@@ -1273,10 +1273,10 @@ void TestSignInCleanupAndLogout(void) {
   char *wctx = query_get(location, "wctx");
   if (!wa || strcmp(wa, "wsignin1.0") != 0 || !wctx) die("query");
   char pending[512];
-  cookie_of(login, "wsfed_pending", pending, sizeof pending);
+  cookie_of(login, "wsfed_caep_c_pending", pending, sizeof pending);
   if (!pending[0]) die("pending");
   char cookie[640];
-  snprintf(cookie, sizeof cookie, "wsfed_pending=%s", pending);
+  snprintf(cookie, sizeof cookie, "wsfed_caep_c_pending=%s", pending);
   char *made = signed_assertion(NULL, NULL, 0);
   char *result = wresult_xml(made, NULL, NULL, NULL, 0, 0);
   char *form = form_body(result, wctx);
@@ -1284,10 +1284,10 @@ void TestSignInCleanupAndLogout(void) {
   iya_http_response *reply = http_must("POST", reply_url, "application/x-www-form-urlencoded", form, cookie);
   if (iya_http_status(reply) != 303) dief("reply %d %s", iya_http_status(reply), iya_http_body(reply));
   char sid[512];
-  cookie_of(reply, "sid", sid, sizeof sid);
-  if (!sid[0]) die("sid");
+  cookie_of(reply, "wsfed_caep_c_sid", sid, sizeof sid);
+  if (!sid[0]) die("wsfed_caep_c_sid");
   char sid_cookie[640];
-  snprintf(sid_cookie, sizeof sid_cookie, "sid=%s", sid);
+  snprintf(sid_cookie, sizeof sid_cookie, "wsfed_caep_c_sid=%s", sid);
   char *home_url = aprintf("%s/", base);
   iya_http_response *home = http_must("GET", home_url, "", "", sid_cookie);
   if (!contains(iya_http_body(home), "Signed in as <strong>alice-1234</strong>") || !contains(iya_http_body(home), "https://idp.test"))
@@ -1354,9 +1354,9 @@ void TestLiveStatusReportsTheSignInWithoutTokens(void) {
   char *wctx = location ? query_get(location, "wctx") : NULL;
   if (!wctx) die("wctx");
   char pending[512];
-  cookie_of(login, "wsfed_pending", pending, sizeof pending);
+  cookie_of(login, "wsfed_caep_c_pending", pending, sizeof pending);
   char cookie[640];
-  snprintf(cookie, sizeof cookie, "wsfed_pending=%s", pending);
+  snprintf(cookie, sizeof cookie, "wsfed_caep_c_pending=%s", pending);
   char *made = signed_assertion(NULL, NULL, 0);
   char *result = wresult_xml(made, NULL, NULL, NULL, 0, 0);
   char *form = form_body(result, wctx);
@@ -1364,9 +1364,9 @@ void TestLiveStatusReportsTheSignInWithoutTokens(void) {
   iya_http_response *reply = http_must("POST", reply_url, "application/x-www-form-urlencoded", form, cookie);
   if (iya_http_status(reply) != 303) dief("reply %d %s", iya_http_status(reply), iya_http_body(reply));
   char sid[512];
-  cookie_of(reply, "sid", sid, sizeof sid);
+  cookie_of(reply, "wsfed_caep_c_sid", sid, sizeof sid);
   char sid_cookie[640];
-  snprintf(sid_cookie, sizeof sid_cookie, "sid=%s", sid);
+  snprintf(sid_cookie, sizeof sid_cookie, "wsfed_caep_c_sid=%s", sid);
   iya_http_response *after = http_must("GET", status_url, "", "", sid_cookie);
   const char *body = iya_http_body(after);
   if (!contains(body, "\"signedIn\":true") || !contains(body, "\"subject\":\"alice-1234\"")) die(body);

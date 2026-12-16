@@ -611,7 +611,7 @@ struct DemoApp::Impl {
 
   std::string pending(const std::string &value, int age) const {
     std::string mark = secure.empty() ? "; Secure" : secure;
-    return "wsfed_pending=" + value + "; Path=" + reply_path + "; HttpOnly; SameSite=None" + mark + "; Max-Age=" + itoa_i(age);
+    return "wsfed_caep_c_pending=" + value + "; Path=" + reply_path + "; HttpOnly; SameSite=None" + mark + "; Max-Age=" + itoa_i(age);
   }
 
   std::string events_panel(const std::string &verify) {
@@ -706,7 +706,7 @@ DemoApp::Handled DemoApp::Handle(const std::string &method_in, const std::string
   for (char &c : method) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
   std::string path = path_of(target);
   auto jar = cookie_jar(header_get(headers, "cookie"));
-  std::string sid = hmac_unsign(impl_->secret, jar.count("sid") ? jar["sid"] : "");
+  std::string sid = hmac_unsign(impl_->secret, jar.count("wsfed_caep_c_sid") ? jar["wsfed_caep_c_sid"] : "");
   Handled out;
   if (path == "/healthz" && method == "GET") {
     out.headers.push_back({"content-type", "text/plain"});
@@ -734,13 +734,13 @@ DemoApp::Handled DemoApp::Handle(const std::string &method_in, const std::string
       if (impl_->receiver) impl_->receiver->Untrack(sid);
     }
     out.headers.push_back({"content-type", "image/gif"});
-    out.headers.push_back({"set-cookie", "sid=; Path=/; HttpOnly; Max-Age=0" + impl_->secure});
+    out.headers.push_back({"set-cookie", "wsfed_caep_c_sid=; Path=/; HttpOnly; Max-Age=0" + impl_->secure});
     out.body = impl_->gif;
     return out;
   }
   if (path == impl_->reply_path && method == "POST") {
     try {
-    std::string pending = hmac_unsign(impl_->secret, jar.count("wsfed_pending") ? jar["wsfed_pending"] : "");
+    std::string pending = hmac_unsign(impl_->secret, jar.count("wsfed_caep_c_pending") ? jar["wsfed_caep_c_pending"] : "");
     std::vector<std::string> ids;
     if (!pending.empty()) ids.push_back(pending);
     RelyingParty::LoginResult who = impl_->party.HandleReply("POST", target, body, ids);
@@ -767,7 +767,7 @@ DemoApp::Handled DemoApp::Handle(const std::string &method_in, const std::string
     out.status = 303;
     out.headers.push_back({"location", next});
     out.headers.push_back({"set-cookie", impl_->pending("", 0)});
-    out.headers.push_back({"set-cookie", "sid=" + hmac_sign(impl_->secret, session_id) + "; Path=/; HttpOnly; SameSite=Lax" +
+    out.headers.push_back({"set-cookie", "wsfed_caep_c_sid=" + hmac_sign(impl_->secret, session_id) + "; Path=/; HttpOnly; SameSite=Lax" +
                                               impl_->secure});
     return out;
     } catch (const std::exception &) {
@@ -794,7 +794,7 @@ DemoApp::Handled DemoApp::Handle(const std::string &method_in, const std::string
     std::string location = impl_->party.Logout(origin);
     out.status = 303;
     out.headers.push_back({"location", location});
-    out.headers.push_back({"set-cookie", "sid=; Path=/; HttpOnly; Max-Age=0" + impl_->secure});
+    out.headers.push_back({"set-cookie", "wsfed_caep_c_sid=; Path=/; HttpOnly; Max-Age=0" + impl_->secure});
     return out;
   }
   if (path == "/FederationMetadata/2007-06/FederationMetadata.xml" && method == "GET") {

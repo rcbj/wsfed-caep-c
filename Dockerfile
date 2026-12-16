@@ -10,6 +10,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY . .
 RUN cmake -S . -B build -DIYA_WSFED_PEP=ON && cmake --build build && ctest --test-dir build --output-on-failure
+# The install script's Iya-Transaction-ID handling, against a stubbed HTTP layer.
+RUN python3 scripts/test_configure_transactions.py
 RUN cmake -S . -B build-tsan -DIYA_WSFED_PEP=ON -DCMAKE_BUILD_TYPE=Debug \
       "-DCMAKE_C_FLAGS=-fsanitize=thread -g -O1" "-DCMAKE_CXX_FLAGS=-fsanitize=thread -g -O1" \
       -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread -DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=thread \
