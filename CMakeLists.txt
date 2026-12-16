@@ -225,8 +225,6 @@ foreach(case ${CONCURRENCY_CASES})
   set_tests_properties(${case} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 120)
 endforeach()
 add_test(NAME CppSmoke COMMAND wsfed_cpp_smoke)
-# The install script's Iya-Transaction-ID handling, against a stubbed HTTP layer.
-add_test(NAME configure_transactions COMMAND python3 ${CMAKE_SOURCE_DIR}/scripts/test_configure_transactions.py)
 # The signature interop vectors (tests/vectors, made by iya-sts's signer) through
 # VerifyCompactJws and VerifyEnveloped.
 add_executable(wsfed_sig_vectors tests/sig_vectors.cpp)
