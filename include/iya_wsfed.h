@@ -191,7 +191,9 @@ int iya_wsfed_receiver_is_tracked(const iya_wsfed_receiver *receiver, const char
    prctl(PR_SET_DUMPABLE, 0), IYA_WSFED_HARDEN_NO_CORE_FILES is
    setrlimit(RLIMIT_CORE, 0), IYA_WSFED_HARDEN_LOCK_KEYS holds every cache key
    made afterwards in OpenSSL's secure heap (NO_DUMPS is Linux only); 0, or -1 naming the step that failed
-   (the others apply). The library never calls it. */
+   (the others apply). The library never calls it.
+   Call it before starting any thread: setting up the secure heap is not
+   safe while other threads use OpenSSL. */
 void iya_wsfed_receiver_end_on(iya_wsfed_receiver *receiver, const char *event_type, int ends);
 void iya_wsfed_receiver_set_session_lifetimes(iya_wsfed_receiver *receiver, long long idle_timeout_sec,
                                               long long absolute_lifetime_sec);

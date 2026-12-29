@@ -597,9 +597,12 @@ void TestEndOnAddsAnEndingEvent(void) {
   iya_wsfed_receiver *receiver = must_receiver(stub->base, remember_end, &ended, NULL, NULL);
   must_start(receiver);
   iya_wsfed_receiver_stop(receiver);
-  iya_wsfed_receiver_set_session_lifetimes(receiver, 0, 0x7fffffffffffffffLL);
+  /* 18446744073709552 s is 2^64 ms and 384 ms: unclamped, the product
+     wraps to 384 ms, and the row would be gone after half a second. */
+  iya_wsfed_receiver_set_session_lifetimes(receiver, 18446744073709552LL, 18446744073709552LL);
   track_login(receiver, "L-d1", "dora", "IDP-D1");
   track_login(receiver, "L-e1", "eve", "IDP-E1");
+  usleep(600000);
   if (!iya_wsfed_receiver_is_tracked(receiver, "L-d1")) die("a clamped lifetime did not track");
   char *dora = aprintf("{\"format\":\"iss_sub\",\"iss\":\"%s\",\"sub\":\"urn:uuid:dora\"}", stub->base);
   const char *change = "\"credential_type\":\"password\",\"change_type\":\"update\"";
