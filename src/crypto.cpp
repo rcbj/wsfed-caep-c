@@ -316,28 +316,6 @@ std::vector<unsigned char> digest_bytes(const std::string &name, const std::stri
   fail("signature", "unsupported digest");
 }
 
-std::vector<unsigned char> rsa_sign_pkcs1(EVP_PKEY *key, const EVP_MD *md, const unsigned char *digest, size_t len) {
-  EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(key, nullptr);
-  if (!ctx || EVP_PKEY_sign_init(ctx) <= 0 || EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_PADDING) <= 0 ||
-      EVP_PKEY_CTX_set_signature_md(ctx, md) <= 0) {
-    if (ctx) EVP_PKEY_CTX_free(ctx);
-    fail("signature", "the signature could not be produced");
-  }
-  size_t siglen = 0;
-  if (EVP_PKEY_sign(ctx, nullptr, &siglen, digest, len) <= 0) {
-    EVP_PKEY_CTX_free(ctx);
-    fail("signature", "the signature could not be produced");
-  }
-  std::vector<unsigned char> sig(siglen);
-  if (EVP_PKEY_sign(ctx, sig.data(), &siglen, digest, len) <= 0) {
-    EVP_PKEY_CTX_free(ctx);
-    fail("signature", "the signature could not be produced");
-  }
-  sig.resize(siglen);
-  EVP_PKEY_CTX_free(ctx);
-  return sig;
-}
-
 bool rsa_verify_pkcs1(EVP_PKEY *key, const EVP_MD *md, const unsigned char *digest, size_t dlen,
                       const unsigned char *sig, size_t slen) {
   EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(key, nullptr);
