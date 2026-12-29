@@ -10,6 +10,7 @@
 #include "demo.hpp"
 #include "iya/wsfed.hpp"
 #include "iya_wsfed.h"
+#include "token_cache.hpp"
 
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
@@ -33,6 +34,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -658,6 +660,86 @@ void concurrency_session_index_is_shared() {
   }
 }
 
+// docs/token-cache.md: the envelope, lifetimes, the end-on option,
+// redaction and the hardening helper.
+void tc_envelope() {
+  using namespace iya::wsfed::tokencache;
+  SecretKey key = SecretKey::Random();
+  SecretKey other = SecretKey::Random();
+  std::string a = Seal(key, "memory", "wsfed-session", "slot-1", "secret");
+  expect(a != Seal(key, "memory", "wsfed-session", "slot-1", "secret"), "two seals of one value differ");
+  expect(a.find("secret") == std::string::npos, "the envelope does not carry the value");
+  std::string out;
+  expect(Open(key, "wsfed-session", "slot-1", a, out) && out == "secret", "the envelope opens");
+  expect(!Open(key, "wsfed-session", "slot-2", a, out), "not under another slot");
+  expect(!Open(key, "wsfed-replay", "slot-1", a, out), "not under another namespace");
+  expect(!Open(other, "wsfed-session", "slot-1", a, out), "not under another key");
+  std::string changed = a;
+  changed[changed.size() - 4] = changed[changed.size() - 4] == 'A' ? 'B' : 'A';
+  expect(!Open(key, "wsfed-session", "slot-1", changed, out), "a changed envelope does not open");
+}
+
+void tc_lifetimes() {
+  SignalsReceiver::Options options = quiet_options(60000, false);
+  options.absolute_lifetime_sec = 1;
+  options.idle_timeout_sec = 0;
+  SignalsReceiver receiver("http://127.0.0.1:9", no_end, options);
+  receiver.Track("L-1", "n", "", "IDP-1", "urn:uuid:alice", "Alice@Example.com");
+  expect(receiver.IsTracked("L-1"), "tracked");
+  expect(receiver.SessionsByPerson("urn:uuid:alice") == std::vector<std::string>{"L-1"}, "found by person");
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  expect(!receiver.IsTracked("L-1") && receiver.SessionsByPerson("urn:uuid:alice").empty(), "past the absolute lifetime");
+  receiver.SetSessionLifetimes(0, 0);
+  receiver.Track("L-2", "n", "", "IDP-2", "urn:uuid:alice", "");
+  expect(receiver.IsTracked("L-2"), "both lifetimes off");
+  SignalsReceiver defaults("http://127.0.0.1:9", no_end, quiet_options(60000, false));
+  defaults.Track("L-3", "n", "", "", "urn:uuid:bob", "");
+  expect(defaults.IsTracked("L-3"), "the defaults track");
+}
+
+void tc_redaction() {
+  iya::wsfed::KeyPairPem pair;
+  pair.private_key_pem = "-----BEGIN PRIVATE KEY-----\nsecretbytes\n-----END PRIVATE KEY-----\n";
+  pair.common_name = "rp";
+  std::ostringstream out;
+  out << pair;
+  expect(out.str().find("secretbytes") == std::string::npos && out.str().find("<redacted>") != std::string::npos, "the key is redacted");
+}
+
+void tc_hardening() {
+  iya::wsfed::HardenProcess(iya::wsfed::kHardenNoCoreFiles);
+  iya_wsfed_error err;
+  std::memset(&err, 0, sizeof err);
+  expect(iya_wsfed_harden_process(IYA_WSFED_HARDEN_NO_CORE_FILES, &err) == 0, "the C helper");
+}
+
+// Eight threads track, look up and untrack sessions of their own people for
+// ten rounds started together; a lookup never names another's session.
+void tc_concurrency_sealed_index() {
+  for (int round = 0; round < 10; round++) {
+    SignalsReceiver receiver("http://127.0.0.1:9", no_end, quiet_options(60000, false));
+    const int threads = 8;
+    Gate gate(threads);
+    std::atomic<int> wrong{0};
+    run_threads(threads, [&](int i) {
+      std::string me = "p" + std::to_string(i);
+      gate.arrive();
+      for (int n = 0; n < 50; n++) {
+        std::string local = me + "-" + std::to_string(n);
+        receiver.Track(local, "n", "", me + "-idp", me, "");
+        for (const auto &id : receiver.SessionsByPerson(me)) {
+          if (id.compare(0, me.size() + 1, me + "-") != 0) wrong++;
+        }
+        if (n % 2) receiver.Untrack(local);
+      }
+    });
+    expect(wrong.load() == 0, "a lookup named another person's session");
+    for (int i = 0; i < threads; i++) {
+      expect(receiver.SessionsByPerson("p" + std::to_string(i)).size() == 25, "each person keeps 25 sessions");
+    }
+  }
+}
+
 // The same response posted by several threads at once: exactly one sign-in,
 // every other a replay.
 void concurrency_one_response_signs_in_once() {
@@ -808,6 +890,11 @@ const Case kCases[] = {
     {"concurrency_demo_revocation_ends_only_its_subject", concurrency_demo_revocation_ends_only_its_subject},
     {"concurrency_demo_serves_users_in_parallel", concurrency_demo_serves_users_in_parallel},
     {"concurrency_demo_idle_client_does_not_block_others", concurrency_demo_idle_client_does_not_block_others},
+    {"tc_envelope", tc_envelope},
+    {"tc_lifetimes", tc_lifetimes},
+    {"tc_redaction", tc_redaction},
+    {"tc_hardening", tc_hardening},
+    {"tc_concurrency_sealed_index", tc_concurrency_sealed_index},
 };
 
 }  // namespace

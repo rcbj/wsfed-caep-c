@@ -6,6 +6,7 @@
 #include "crypto.hpp"
 #include "json.hpp"
 #include "sigalg.hpp"
+#include "token_cache.hpp"
 #include "xml.hpp"
 
 #include <cstdint>
@@ -102,6 +103,8 @@ IdpInfo read_idp_metadata(const std::string &xml, const std::string &entity_id);
 // for its key type (content ciphers, CBC only with allow_cbc).
 std::string write_rp_metadata(const std::string &realm, const std::string &reply, const std::string &cert_pem, EVP_PKEY *key, bool allow_cbc);
 
+// Assertions already accepted, kept as HMAC-SHA-256 of the id under a random
+// key made with the cache (docs/token-cache.md).
 class ReplayCache {
  public:
   explicit ReplayCache(int max_entries = 10000);
@@ -109,6 +112,7 @@ class ReplayCache {
 
  private:
   std::mutex mu_;
+  tokencache::SecretKey key_ = tokencache::SecretKey::Random();
   std::map<std::string, int64_t> entries_;
   int max_;
 };

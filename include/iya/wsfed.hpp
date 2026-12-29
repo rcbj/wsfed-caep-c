@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <iosfwd>
 #include <map>
 #include <memory>
 #include <optional>
@@ -54,6 +55,17 @@ struct KeyPairPem {
   std::string certificate_pem;
   std::string common_name;
 };
+
+// Printing a KeyPairPem never shows the private key.
+std::ostream &operator<<(std::ostream &out, const KeyPairPem &pair);
+
+// Opt-in process hardening (docs/token-cache.md); the library never calls it.
+// kHardenNoDumps is prctl(PR_SET_DUMPABLE, 0), kHardenNoCoreFiles is
+// setrlimit(RLIMIT_CORE, 0), kHardenLockKeys locks every cache key made
+// afterwards into memory (mlock). Throws failure "config" naming a step that
+// failed; the others still apply.
+enum HardenFlags : unsigned { kHardenNoDumps = 1, kHardenNoCoreFiles = 2, kHardenLockKeys = 4, kHardenAll = 7 };
+void HardenProcess(unsigned flags = kHardenAll);
 
 KeyPairPem CreateSelfSignedKeyPair(const std::string &common_name, int days, int bits);
 
@@ -205,6 +217,15 @@ class SignalsReceiver {
     // Add Subject at sign-in and Remove Subject when that person's last
     // sign-in ends. A refusal is recorded and never fails the sign-in.
     bool add_subjects = true;
+    // Event types that also end the sessions they name, beyond the defaults
+    // (session-revoked, sessions-revoked, account-disabled, account-purged,
+    // credential-compromise), such as credential-change, token-claims-change
+    // or identifier-changed. Empty by default.
+    std::vector<std::string> also_end_on;
+    // A tracked session idle this long, or this old, is no longer tracked
+    // (docs/token-cache.md). 0 turns either off.
+    int64_t idle_timeout_sec = 86400;
+    int64_t absolute_lifetime_sec = 2592000;
 #if IYA_WSFED_PEP
     // Non-owning. Events and the application subject are asked only when
     // this PEP wants them (local mode, or a central Permit cache).
@@ -256,6 +277,10 @@ class SignalsReceiver {
   void Untrack(const std::string &local_id);
   bool IsTracked(const std::string &local_id) const;
   std::vector<std::string> SessionsByPerson(const std::string &person) const;
+  // As Options::also_end_on, after construction: whether event_type ends
+  // the sessions it names.
+  void EndOn(const std::string &event_type, bool ends);
+  void SetSessionLifetimes(int64_t idle_timeout_sec, int64_t absolute_lifetime_sec);
   std::string StreamId() const;
   SubjectsHealth GetSubjectsHealth() const;
   // Asks the transmitter for a verification event (SSF 1.0 section 8.1.4).

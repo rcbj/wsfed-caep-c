@@ -66,6 +66,8 @@ add_library(iya_wsfed
   src/token.cpp
   src/party.cpp
   src/ssf.cpp
+  src/token_cache.cpp
+  src/token_safety.cpp
   src/cli.cpp
   src/c_api.cpp)
 add_library(iya::wsfed ALIAS iya_wsfed)
@@ -219,6 +221,11 @@ set(CONCURRENCY_CASES
   concurrency_demo_revocation_ends_only_its_subject
   concurrency_demo_serves_users_in_parallel
   concurrency_demo_idle_client_does_not_block_others
+  tc_envelope
+  tc_lifetimes
+  tc_redaction
+  tc_hardening
+  tc_concurrency_sealed_index
 )
 foreach(case ${CONCURRENCY_CASES})
   add_test(NAME ${case} COMMAND wsfed_concurrency ${case})

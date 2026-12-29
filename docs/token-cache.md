@@ -1,0 +1,48 @@
+---
+title: What the library caches, and how
+---
+
+<!--
+SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+SPDX-License-Identifier: MIT
+-->
+
+# What the library caches, and how
+
+This library holds no token: a WS-Federation session is the application's. Two things are kept in memory by the library itself, and both are protected by default with nothing beyond OpenSSL:
+
+- the **replay cache** of the `RelyingParty`: the assertions it has accepted, until they expire;
+- the **session index** of the `SignalsReceiver` (what `Track` records): which of the application's sessions belong to which person, email address and IdP session, so a Shared Signals event can end exactly those.
+
+| What | Default |
+|---|---|
+| Replay cache keys | **HMAC-SHA-256** of the assertion id under a random 32-byte key made with the cache and held only in memory; the ids themselves are not kept. |
+| Session index rows | **Encrypted**: each row (local id, person, email, IdP session) is an AES-256-GCM envelope (OpenSSL EVP, a fresh random 12-byte nonce per write; additional data the length-prefixed `iya-token-cache/v1`, the namespace `wsfed-session`, the hashed id and the key id) under a random 32-byte key held only in memory. |
+| Session index lookups | **By HMAC-SHA-256** of the local id, person, email (lower-cased) and IdP session, compared in constant time, under a second random in-memory key. |
+| Idle timeout | **24 hours** (`Options::idle_timeout_sec`, `SetSessionLifetimes`, `iya_wsfed_receiver_set_session_lifetimes`; 0 is off). `IsTracked` finding a session counts as use, written at most once a minute. |
+| Absolute lifetime | **30 days** (`Options::absolute_lifetime_sec` and the same calls; 0 is off), counted from `Track`. The time given to `Track` (`expires_at_ms`) still applies. Both are checked when the index is read; no timer runs. |
+| Events that end sessions | **`session-revoked`** (by IdP session, else the whole subject), **`sessions-revoked`**, **`account-disabled`**, **`account-purged`**, **`credential-compromise`**, as before; only once the application starts a receiver. |
+| More ending events | **None.** `Options::also_end_on`, `SignalsReceiver::EndOn(type, true)` or `iya_wsfed_receiver_end_on` add one, for example `credential-change`, `token-claims-change` or `identifier-changed`. |
+| Redaction | **On**: `operator<<` of `KeyPairPem` prints `<redacted>` for the private key. No error names a session or a person. |
+| Wiping | **On**: keys and every decrypted row are wiped with `OPENSSL_cleanse` when released. |
+| Process hardening | **Off**; the library never calls it. |
+
+What this library does **not** do, because it caches no tokens: key providers for a shared store and compare-and-set refresh. WS-Federation issues no refresh token, and the index lives in one process (README, *Thread safety*). A session removed by an event is removed from the index once `onEndSessions` returns; the application removes it from its own store there.
+
+After an upgrade nothing persists to change: both caches live only in memory and start empty.
+
+## The opt-in hardening
+
+`iya::wsfed::HardenProcess(flags)` (`iya_wsfed_harden_process`) is for the application to call, once, at start:
+
+| Flag | Effect |
+|---|---|
+| `kHardenNoDumps` (`IYA_WSFED_HARDEN_NO_DUMPS`) | `prctl(PR_SET_DUMPABLE, 0)`: no core dump, and no `ptrace` attach by the same user |
+| `kHardenNoCoreFiles` (`IYA_WSFED_HARDEN_NO_CORE_FILES`) | `setrlimit(RLIMIT_CORE, 0)` |
+| `kHardenLockKeys` (`IYA_WSFED_HARDEN_LOCK_KEYS`) | every cache key made afterwards is locked into memory (`mlock`) |
+
+A step that fails is reported (``failure` "config"`, or `-1` with `err` set) and the others still apply.
+
+## Tests
+
+`tests/concurrency.cpp`: `tc_envelope`, `tc_lifetimes` (including that the defaults track), `tc_redaction`, `tc_hardening` (the C++ and C helpers) and `tc_concurrency_sealed_index` (eight threads started together over ten rounds); the existing `concurrency_one_response_signs_in_once` covers the hashed replay cache. The test stage runs them under ThreadSanitizer.

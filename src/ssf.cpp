@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "detail.hpp"
+#include "token_cache.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -194,74 +195,172 @@ class SubjectLocks {
   std::map<std::string, std::shared_ptr<Entry>> entries_;
 };
 
+// What the receiver knows of the application's sign-ins (docs/token-cache.md):
+// each row is sealed (AES-256-GCM) under a random key made with the index and
+// held only in memory, and found by HMAC-SHA-256 of its id, person, email and
+// IdP session, never by the values. A row idle for idle_ms or older than
+// absolute_ms (0 is off) is gone at the next read.
 class SessionIndex {
+  struct Held {
+    std::string person;
+    std::string email;
+    std::string idp_session;
+    int64_t expires_at_ms = 0;
+    int64_t created_ms = 0;
+    int64_t last_used_ms = 0;
+    std::string sealed;
+  };
+
  public:
-  void add(Session session) {
+  void set_lifetimes(int64_t idle_sec, int64_t absolute_sec) {
     std::lock_guard<std::mutex> lock(mu_);
-    if (static_cast<int>(sessions_.size()) >= max_ && !sessions_.count(session.local_id)) {
-      // Expired sessions go first; only then the oldest key.
-      int64_t now = now_ms();
+    idle_ms_ = idle_sec > 0 ? idle_sec * 1000 : 0;
+    absolute_ms_ = absolute_sec > 0 ? absolute_sec * 1000 : 0;
+  }
+  void add(Session session) {
+    if (!session.email.empty()) session.email = lower_copy(session.email);
+    std::string slot = hash("wsfed-session-id", session.local_id);
+    Held held;
+    held.person = session.person.empty() ? std::string() : hash("wsfed-person", session.person);
+    held.email = session.email.empty() ? std::string() : hash("wsfed-email", session.email);
+    held.idp_session = session.idp_session.empty() ? std::string() : hash("wsfed-idp-session", session.idp_session);
+    held.expires_at_ms = session.expires_at_ms;
+    held.created_ms = now_ms();
+    held.last_used_ms = held.created_ms;
+    std::string plain = plain_of(session);
+    held.sealed = tokencache::Seal(key_, "memory", kNs, slot, plain);
+    tokencache::Wipe(plain);
+    std::lock_guard<std::mutex> lock(mu_);
+    if (static_cast<int>(sessions_.size()) >= max_ && !sessions_.count(slot)) {
+      // Dead rows go first; only then the first key.
       for (auto it = sessions_.begin(); it != sessions_.end();) {
-        if (it->second.expired(now)) it = sessions_.erase(it);
+        if (!live(it->second, held.created_ms)) it = sessions_.erase(it);
         else ++it;
       }
       while (static_cast<int>(sessions_.size()) >= max_ && !sessions_.empty()) sessions_.erase(sessions_.begin());
     }
-    if (!session.email.empty()) session.email = lower_copy(session.email);
-    sessions_[session.local_id] = std::move(session);
+    sessions_[slot] = std::move(held);
   }
   void remove(const std::string &id) {
+    std::string slot = hash("wsfed-session-id", id);
     std::lock_guard<std::mutex> lock(mu_);
-    sessions_.erase(id);
-  }
-  std::vector<std::string> find(const std::function<bool(const Session &)> &match) {
-    std::lock_guard<std::mutex> lock(mu_);
-    std::vector<std::string> out;
-    int64_t now = now_ms();
-    for (auto it = sessions_.begin(); it != sessions_.end();) {
-      if (it->second.expired(now)) it = sessions_.erase(it);
-      else ++it;
-    }
-    for (const auto &kv : sessions_) {
-      if (match(kv.second)) out.push_back(kv.first);
-    }
-    return out;
+    sessions_.erase(slot);
   }
   std::vector<std::string> by_person(const std::string &person) {
-    return find([&](const Session &s) { return s.person == person; });
+    std::string want = hash("wsfed-person", person);
+    return find([&](const Held &h) { return !h.person.empty() && tokencache::Same(h.person, want); });
   }
   std::vector<std::string> by_email(const std::string &email) {
-    std::string wanted = lower_copy(email);
-    return find([&](const Session &s) { return s.email == wanted; });
+    std::string want = hash("wsfed-email", lower_copy(email));
+    return find([&](const Held &h) { return !h.email.empty() && tokencache::Same(h.email, want); });
   }
   std::vector<std::string> by_idp(const std::string &idp) {
-    return find([&](const Session &s) { return s.idp_session == idp; });
+    std::string want = hash("wsfed-idp-session", idp);
+    return find([&](const Held &h) { return !h.idp_session.empty() && tokencache::Same(h.idp_session, want); });
   }
+  // True for a live row; counts as use (written at most once a minute).
   bool contains(const std::string &id) {
+    std::string slot = hash("wsfed-session-id", id);
     std::lock_guard<std::mutex> lock(mu_);
-    auto found = sessions_.find(id);
-    return found != sessions_.end() && !found->second.expired(now_ms());
+    auto found = sessions_.find(slot);
+    int64_t now = now_ms();
+    if (found == sessions_.end() || !live(found->second, now)) return false;
+    if (now - found->second.last_used_ms >= 60000) found->second.last_used_ms = now;
+    return true;
   }
   std::optional<Session> get(const std::string &id) {
+    std::string slot = hash("wsfed-session-id", id);
     std::lock_guard<std::mutex> lock(mu_);
-    auto found = sessions_.find(id);
+    auto found = sessions_.find(slot);
     if (found == sessions_.end()) return std::nullopt;
-    return found->second;
+    return open(slot, found->second);
   }
   // Removes and returns id's session only while its subject key is still key.
   std::optional<Session> take_if(const std::string &id, const std::string &key) {
+    std::string slot = hash("wsfed-session-id", id);
     std::lock_guard<std::mutex> lock(mu_);
-    auto found = sessions_.find(id);
-    if (found == sessions_.end() || found->second.subject_key() != key) return std::nullopt;
-    Session session = std::move(found->second);
+    auto found = sessions_.find(slot);
+    if (found == sessions_.end()) return std::nullopt;
+    std::optional<Session> session = open(slot, found->second);
+    if (!session) {
+      sessions_.erase(found);
+      return std::nullopt;
+    }
+    if (session->subject_key() != key) return std::nullopt;
     sessions_.erase(found);
     return session;
   }
 
  private:
+  static constexpr const char *kNs = "wsfed-session";
+
+  std::string hash(const char *what, const std::string &value) const { return tokencache::SlotKey(&index_key_, what, value); }
+
+  bool live(const Held &h, int64_t now) const {
+    if (h.expires_at_ms > 0 && h.expires_at_ms <= now) return false;
+    if (absolute_ms_ > 0 && now - h.created_ms >= absolute_ms_) return false;
+    if (idle_ms_ > 0 && now - h.last_used_ms >= idle_ms_) return false;
+    return true;
+  }
+
+  static std::string plain_of(const Session &s) {
+    std::string out = s.local_id;
+    out.push_back('\0');
+    out += s.person;
+    out.push_back('\0');
+    out += s.email;
+    out.push_back('\0');
+    out += s.idp_session;
+    return out;
+  }
+
+  std::optional<Session> open(const std::string &slot, const Held &h) const {
+    std::string plain;
+    if (!tokencache::Open(key_, kNs, slot, h.sealed, plain)) return std::nullopt;
+    std::vector<std::string> parts;
+    size_t start = 0;
+    for (size_t i = 0; i <= plain.size(); i++) {
+      if (i == plain.size() || plain[i] == '\0') {
+        parts.push_back(plain.substr(start, i - start));
+        start = i + 1;
+      }
+    }
+    tokencache::Wipe(plain);
+    if (parts.size() != 4) return std::nullopt;
+    Session session;
+    session.local_id = parts[0];
+    session.person = parts[1];
+    session.email = parts[2];
+    session.idp_session = parts[3];
+    session.expires_at_ms = h.expires_at_ms;
+    return session;
+  }
+
+  std::vector<std::string> find(const std::function<bool(const Held &)> &match) {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<std::string> out;
+    int64_t now = now_ms();
+    for (auto it = sessions_.begin(); it != sessions_.end();) {
+      if (!live(it->second, now)) {
+        it = sessions_.erase(it);
+        continue;
+      }
+      if (match(it->second)) {
+        auto session = open(it->first, it->second);
+        if (session) out.push_back(session->local_id);
+      }
+      ++it;
+    }
+    return out;
+  }
+
   std::mutex mu_;
-  std::map<std::string, Session> sessions_;
+  tokencache::SecretKey key_ = tokencache::SecretKey::Random();
+  tokencache::SecretKey index_key_ = tokencache::SecretKey::Random();
+  std::map<std::string, Held> sessions_;
   int max_ = 100000;
+  int64_t idle_ms_ = 86400LL * 1000;
+  int64_t absolute_ms_ = 2592000LL * 1000;
 };
 
 struct Flight {
@@ -454,6 +553,7 @@ struct SignalsReceiver::Impl {
   TlsMaterial tls;
   bool has_tls = false;
   std::vector<std::string> events_requested;
+  std::mutex end_on_mu;
   std::vector<std::string> end_on;
   SessionIndex index;
   SubjectLocks subject_locks;
@@ -870,7 +970,11 @@ struct SignalsReceiver::Impl {
       SubjectView subject;
       if (sub && sub->type == Json::Object) subject = SubjectOf(json_dump(*sub), issuer);
       auto sessions = sessions_for(event_kv.first, subject);
-      bool ends = contains_str(end_on, event_kv.first) && !sessions.empty();
+      bool ends = false;
+      {
+        std::lock_guard<std::mutex> lock(end_on_mu);
+        ends = contains_str(end_on, event_kv.first) && !sessions.empty();
+      }
       SignalEvent event;
       event.type = event_kv.first;
       event.payload_json = json_dump(event_kv.second);
@@ -1072,6 +1176,10 @@ SignalsReceiver::SignalsReceiver(std::string transmitter, EndFn on_end, Options 
   impl_->on_end = std::move(on_end);
   impl_->events_requested = default_requested();
   impl_->end_on = default_ending();
+  for (const std::string &item : options.also_end_on) {
+    if (!contains_str(impl_->end_on, item)) impl_->end_on.push_back(item);
+  }
+  impl_->index.set_lifetimes(options.idle_timeout_sec, options.absolute_lifetime_sec);
   if (options.poll_interval_ms > 0) impl_->poll_interval_ms = options.poll_interval_ms;
   if (options.max_events > 0) impl_->max_events = options.max_events;
   if (!options.subject_attribute.empty()) impl_->subject_attribute = options.subject_attribute;
@@ -1259,6 +1367,17 @@ bool SignalsReceiver::IsTracked(const std::string &local_id) const {
 }
 
 std::vector<std::string> SignalsReceiver::SessionsByPerson(const std::string &person) const { return impl_->index.by_person(person); }
+
+void SignalsReceiver::EndOn(const std::string &event_type, bool ends) {
+  std::lock_guard<std::mutex> lock(impl_->end_on_mu);
+  auto &list = impl_->end_on;
+  list.erase(std::remove(list.begin(), list.end(), event_type), list.end());
+  if (ends) list.push_back(event_type);
+}
+
+void SignalsReceiver::SetSessionLifetimes(int64_t idle_timeout_sec, int64_t absolute_lifetime_sec) {
+  impl_->index.set_lifetimes(idle_timeout_sec, absolute_lifetime_sec);
+}
 
 SignalsReceiver::SubjectsHealth SignalsReceiver::GetSubjectsHealth() const {
   if (!impl_) return SubjectsHealth{};
