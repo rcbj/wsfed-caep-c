@@ -173,6 +173,7 @@ set(WSFED_CASES
   TestSubjects
   TestPollStreamEndsTheNamedSessions
   TestEndOnAddsAnEndingEvent
+  TestAccountEventEndsEverySession
   TestForgedSetsAreReported
   TestEventCatalog
   TestHandlerAndOnEndErrorsAreStillAcknowledged

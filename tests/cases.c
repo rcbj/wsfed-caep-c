@@ -623,6 +623,47 @@ void TestEndOnAddsAnEndingEvent(void) {
   stub_close(stub, server);
 }
 
+/* An account-wide event whose subject is complex {user, session} ends every
+   session of the user, and one naming only a session ends every session of
+   that session's person; session-revoked alone narrows to the session. */
+void TestAccountEventEndsEverySession(void) {
+  const char *events[] = {"account_disabled", "credential_compromise", "session_revoked"};
+  for (int e = 0; e < 3; e++) {
+    for (int only_session = 0; only_session < 2; only_session++) {
+      if (e == 2 && only_session) continue;
+      iya_http_server *server = NULL;
+      Stub *stub = stub_open(&server);
+      EndState ended;
+      memset(&ended, 0, sizeof ended);
+      pthread_mutex_init(&ended.mu, NULL);
+      iya_wsfed_receiver *receiver = must_receiver(stub->base, remember_end, &ended, NULL, NULL);
+      must_start(receiver);
+      iya_wsfed_receiver_stop(receiver);
+      track_login(receiver, "L-f1", "fay", "IDP-F1");
+      track_login(receiver, "L-f2", "fay", "IDP-F2");
+      track_login(receiver, "L-g1", "gus", "IDP-G1");
+      char *subject = only_session
+                          ? strdup("{\"format\":\"complex\",\"session\":{\"format\":\"opaque\",\"id\":\"IDP-F1\"}}")
+                          : aprintf("{\"format\":\"complex\",\"user\":{\"format\":\"iss_sub\",\"iss\":\"%s\",\"sub\":\"urn:uuid:fay\"},"
+                                    "\"session\":{\"format\":\"opaque\",\"id\":\"IDP-F1\"}}",
+                                    stub->base);
+      const char *fields = e == 1 ? "\"credential_type\":\"password\"" : NULL;
+      free(stub_put(stub, ev(events[e]), subject, fields, NULL, NULL, NULL));
+      must_poll(receiver);
+      int want = e == 2 ? 1 : 2;
+      if (ended.n != 1 || ended.counts[0] != want) dief("%s/%d: ended %d of %d", events[e], only_session, ended.n ? ended.counts[0] : 0, want);
+      int f1 = iya_wsfed_receiver_is_tracked(receiver, "L-f1");
+      int f2 = iya_wsfed_receiver_is_tracked(receiver, "L-f2");
+      if (f1 || (e == 2 ? !f2 : f2)) dief("%s/%d: wrong sessions ended", events[e], only_session);
+      if (!iya_wsfed_receiver_is_tracked(receiver, "L-g1")) dief("%s/%d: another person's session went", events[e], only_session);
+      iya_wsfed_receiver_free(receiver);
+      free(subject);
+      pthread_mutex_destroy(&ended.mu);
+      stub_close(stub, server);
+    }
+  }
+}
+
 void TestForgedSetsAreReported(void) {
   iya_http_server *server = NULL;
   Stub *stub = stub_open(&server);

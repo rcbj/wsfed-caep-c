@@ -895,6 +895,7 @@ void TestVerifiesASetAndRefusesTheWrongKey(void);
 void TestSubjects(void);
 void TestPollStreamEndsTheNamedSessions(void);
 void TestEndOnAddsAnEndingEvent(void);
+void TestAccountEventEndsEverySession(void);
 void TestForgedSetsAreReported(void);
 void TestEventCatalog(void);
 void TestHandlerAndOnEndErrorsAreStillAcknowledged(void);
@@ -965,6 +966,7 @@ int main(int argc, char **argv) {
   RUN(TestSubjects)
   RUN(TestPollStreamEndsTheNamedSessions)
   RUN(TestEndOnAddsAnEndingEvent)
+  RUN(TestAccountEventEndsEverySession)
   RUN(TestForgedSetsAreReported)
   RUN(TestEventCatalog)
   RUN(TestHandlerAndOnEndErrorsAreStillAcknowledged)

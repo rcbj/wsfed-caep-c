@@ -262,6 +262,30 @@ class SessionIndex {
     std::string want = hash("wsfed-idp-session", idp);
     return find([&](const Held &h) { return !h.idp_session.empty() && tokencache::Same(h.idp_session, want); });
   }
+  // Every session of the people (or, without a person, the email addresses)
+  // the rows of this IdP session belong to, those rows included.
+  std::vector<std::string> by_account_of_idp(const std::string &idp) {
+    std::string want = hash("wsfed-idp-session", idp);
+    auto of_session = [&](const Held &h) { return !h.idp_session.empty() && tokencache::Same(h.idp_session, want); };
+    std::vector<std::string> people;
+    std::vector<std::string> mails;
+    find([&](const Held &h) {
+      if (of_session(h)) {
+        if (!h.person.empty()) people.push_back(h.person);
+        else if (!h.email.empty()) mails.push_back(h.email);
+      }
+      return false;
+    });
+    auto among = [](const std::vector<std::string> &hashes, const std::string &h) {
+      bool hit = false;
+      for (const auto &one : hashes) hit = tokencache::Same(one, h) || hit;
+      return hit;
+    };
+    return find([&](const Held &h) {
+      return of_session(h) || (!h.person.empty() && among(people, h.person)) ||
+             (h.person.empty() && !h.email.empty() && among(mails, h.email));
+    });
+  }
   // True for a live row; counts as use (written at most once a minute).
   bool contains(const std::string &id) {
     std::string slot = hash("wsfed-session-id", id);
@@ -902,12 +926,14 @@ struct SignalsReceiver::Impl {
 
   std::vector<std::string> sessions_for(const std::string &event_type, const SubjectView &subject) {
     if (event_type == event_map().at("verification") || event_type == event_map().at("stream_updated")) return {};
-    if (subject.idp_session) {
-      auto found = index.by_idp(*subject.idp_session);
-      if (!found.empty() || event_type == event_map().at("session_revoked")) return found;
-    }
+    // Only CAEP session-revoked narrows to the session a complex subject
+    // names. Every other event is about the account: every session of its
+    // person (or email), and, when the subject names only a session, every
+    // session of the people that session belongs to.
+    if (subject.idp_session && event_type == event_map().at("session_revoked")) return index.by_idp(*subject.idp_session);
     if (subject.person) return index.by_person(*subject.person);
     if (subject.email) return index.by_email(*subject.email);
+    if (subject.idp_session) return index.by_account_of_idp(*subject.idp_session);
     return {};
   }
 
