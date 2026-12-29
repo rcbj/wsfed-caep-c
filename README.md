@@ -75,6 +75,8 @@ A web application serves many request threads; this is what each object allows.
 
 The demo serves up to 32 requests at once, keeps each browser's sign-in under its own signed cookie, and ends, on a session-revoked event, only the sessions whose person (or email) the event names; it shows every accepted event on `/live-status` to every signed-in browser.
 
+**libxml2 and the process.** xmlsec1 is initialised once, on the library's first use. On libxml2 older than 2.13 (Debian trixie's 2.12 among them), that installs xmlsec1's no-XXE external entity loader process-wide (`xmlSetExternalEntityLoader`): from then on every libxml2 parse in the process, the application's own included, refuses an external entity or DTD subset other than the initial document, and the application must not clear libxml2's loader before the library's first use. On libxml2 2.13 and later nothing process-wide is installed and xmlsec1 uses the XML_PARSE_NO_XXE parser option.
+
 ## Live iya-sts test and the nightly suite
 
 ```bash

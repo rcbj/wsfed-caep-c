@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "detail.hpp"
+#include "json_names.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -395,6 +396,9 @@ JwsVerified VerifyCompactJws(const std::string &token, const std::string &keys_j
     fail("signature", "the SET's header or payload is not JSON");
   }
   if (header.type != Json::Object || payload.type != Json::Object) fail("signature", "the SET's header or payload is not JSON");
+  if (json_names::has_duplicate(header_raw) || json_names::has_duplicate(payload_raw)) {
+    fail("signature", "the SET's header or payload names a member twice");
+  }
   std::string alg = string_of(header.get("alg"));
   std::string kty = sigalg::jws_kty(alg);
   if (kty.empty()) {

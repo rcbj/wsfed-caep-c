@@ -18,6 +18,7 @@ constexpr const char* kOwn = "OpenSSL";
 constexpr const char* kJwtMlDsa = "a libjwt release with ML-DSA (RFC 9964) on by default, not behind the experimental WITH_ML_DSA";
 constexpr const char* kJwtSlhDsa = "a libjwt release with SLH-DSA in JOSE (draft-ietf-cose-sphincs-plus)";
 constexpr const char* kJwtComposite = "a libjwt release with draft-ietf-jose-pq-composite-sigs";
+constexpr const char* kJwtPss = "a libjwt release that verifies RSASSA-PSS with the salt length fixed to the hash length (RFC 7518 section 3.5)";
 constexpr const char* kJwtEd25519 = "a libjwt release with the RFC 9864 fully-specified name Ed25519";
 constexpr const char* kXmlsecMlKem =
     "an xmlsec1 release with ML-KEM followed by the HKDF KeyDerivationMethod (xmlsec1 1.3.14 uses the ML-KEM shared secret as the "
@@ -28,9 +29,9 @@ const std::vector<Row> kTable = {
     {Family::JwsVerify, "RS256", S, kJwt, ""},
     {Family::JwsVerify, "RS384", S, kJwt, ""},
     {Family::JwsVerify, "RS512", S, kJwt, ""},
-    {Family::JwsVerify, "PS256", S, kJwt, ""},
-    {Family::JwsVerify, "PS384", S, kJwt, ""},
-    {Family::JwsVerify, "PS512", S, kJwt, ""},
+    {Family::JwsVerify, "PS256", I, kOwn, kJwtPss},
+    {Family::JwsVerify, "PS384", I, kOwn, kJwtPss},
+    {Family::JwsVerify, "PS512", I, kOwn, kJwtPss},
     {Family::JwsVerify, "ES256", S, kJwt, ""},
     {Family::JwsVerify, "ES384", S, kJwt, ""},
     {Family::JwsVerify, "ES512", S, kJwt, ""},
