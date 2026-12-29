@@ -546,28 +546,4 @@ bool ecdsa_der_as_raw(EVP_PKEY* key, const unsigned char* sig, size_t sig_len, s
   return ok;
 }
 
-bool verify_xml(EVP_PKEY* key, const std::string& method_uri, const std::string& signed_info,
-                const unsigned char* sig, size_t sig_len) {
-  if (!key || !sig || !xml_key_fits(key, method_uri)) return false;
-  const auto* data = reinterpret_cast<const unsigned char*>(signed_info.data());
-  size_t len = signed_info.size();
-  const EVP_MD* md = nullptr;
-  if (method_uri == kXmlRsaSha256) md = EVP_sha256();
-  if (method_uri == kXmlRsaSha384) md = EVP_sha384();
-  if (method_uri == kXmlRsaSha512) md = EVP_sha512();
-  if (md) return digest_verify(key, md, RSA_PKCS1_PADDING, data, len, sig, sig_len);
-  if (method_uri == kXmlEcdsaSha256) md = EVP_sha256();
-  if (method_uri == kXmlEcdsaSha384) md = EVP_sha384();
-  if (md) {
-    int field = (EVP_PKEY_get_bits(key) + 7) / 8;
-    return ecdsa_verify(key, md, field, true, data, len, sig, sig_len);
-  }
-  if (const char* name = xml_pq_name(method_uri)) {
-    const PqAlg* pq = pq_named(name);
-    if (sig_len != pq->sig_len) return false;
-    return message_verify(key, name, data, len, sig, sig_len, "");
-  }
-  return false;
-}
-
 }  // namespace iya::wsfed::sigalg

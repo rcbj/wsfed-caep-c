@@ -68,11 +68,6 @@ bool xml_key_fits(EVP_PKEY* key, const std::string& method_uri);
 // When sig is one strict DER Ecdsa-Sig-Value and key is an EC key, its raw
 // r || s form for that key's curve (XML Signature 1.1), and true.
 bool ecdsa_der_as_raw(EVP_PKEY* key, const unsigned char* sig, size_t sig_len, std::vector<unsigned char>& raw);
-// True when sig is the method's signature of the canonical SignedInfo octets under
-// key (from the configured certificate). RSA keys under 2048 bits and EC keys
-// under 256 bits are refused. ECDSA SignatureValue is raw r || s (DER accepted).
-bool verify_xml(EVP_PKEY* key, const std::string& method_uri, const std::string& signed_info,
-                const unsigned char* sig, size_t sig_len);
 
 // The running OpenSSL, as OpenSSL_version(OPENSSL_VERSION) gives it.
 std::string openssl_runtime();
