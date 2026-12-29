@@ -3,6 +3,8 @@
 
 #include "crypto.hpp"
 
+#include "jose_std.hpp"
+
 #include "b64.hpp"
 
 #include <openssl/bn.h>
@@ -72,6 +74,7 @@ std::string client_identity_problem(const std::string &cert_pem, const std::stri
 }
 
 std::shared_ptr<PKey> load_private_key(const std::string &pem) {
+  jose_std::init();
   if (pem.find("-----BEGIN ") == std::string::npos) {
     fail("config", "the private key or certificate cannot be read: not a PEM");
   }
@@ -89,6 +92,7 @@ std::shared_ptr<PKey> load_private_key(const std::string &pem) {
 }
 
 std::shared_ptr<Cert> load_certificate(const std::string &pem) {
+  jose_std::init();
   if (pem.find("-----BEGIN ") == std::string::npos) {
     fail("config", "the private key or certificate cannot be read: not a PEM");
   }
