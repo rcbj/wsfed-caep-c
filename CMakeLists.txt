@@ -172,6 +172,7 @@ set(WSFED_CASES
   TestVerifiesASetAndRefusesTheWrongKey
   TestSubjects
   TestPollStreamEndsTheNamedSessions
+  TestEndOnAddsAnEndingEvent
   TestForgedSetsAreReported
   TestEventCatalog
   TestHandlerAndOnEndErrorsAreStillAcknowledged

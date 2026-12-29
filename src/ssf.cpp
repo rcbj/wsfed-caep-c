@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <thread>
 
@@ -214,8 +215,11 @@ class SessionIndex {
  public:
   void set_lifetimes(int64_t idle_sec, int64_t absolute_sec) {
     std::lock_guard<std::mutex> lock(mu_);
-    idle_ms_ = idle_sec > 0 ? idle_sec * 1000 : 0;
-    absolute_ms_ = absolute_sec > 0 ? absolute_sec * 1000 : 0;
+    // Seconds to milliseconds, clamped so a huge value cannot overflow: past
+    // the clamp (about 292 million years) it is as good as off.
+    constexpr int64_t kMaxSec = std::numeric_limits<int64_t>::max() / 1000;
+    idle_ms_ = idle_sec <= 0 ? 0 : (idle_sec > kMaxSec ? kMaxSec : idle_sec) * 1000;
+    absolute_ms_ = absolute_sec <= 0 ? 0 : (absolute_sec > kMaxSec ? kMaxSec : absolute_sec) * 1000;
   }
   void add(Session session) {
     if (!session.email.empty()) session.email = lower_copy(session.email);

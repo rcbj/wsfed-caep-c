@@ -585,6 +585,44 @@ void TestPollStreamEndsTheNamedSessions(void) {
   stub_close(stub, server);
 }
 
+/* The default ending set is unchanged (credential-change ends nothing);
+   iya_wsfed_receiver_end_on opts an event in and back out; a huge lifetime
+   is clamped and still tracks. */
+void TestEndOnAddsAnEndingEvent(void) {
+  iya_http_server *server = NULL;
+  Stub *stub = stub_open(&server);
+  EndState ended;
+  memset(&ended, 0, sizeof ended);
+  pthread_mutex_init(&ended.mu, NULL);
+  iya_wsfed_receiver *receiver = must_receiver(stub->base, remember_end, &ended, NULL, NULL);
+  must_start(receiver);
+  iya_wsfed_receiver_stop(receiver);
+  iya_wsfed_receiver_set_session_lifetimes(receiver, 0, 0x7fffffffffffffffLL);
+  track_login(receiver, "L-d1", "dora", "IDP-D1");
+  track_login(receiver, "L-e1", "eve", "IDP-E1");
+  if (!iya_wsfed_receiver_is_tracked(receiver, "L-d1")) die("a clamped lifetime did not track");
+  char *dora = aprintf("{\"format\":\"iss_sub\",\"iss\":\"%s\",\"sub\":\"urn:uuid:dora\"}", stub->base);
+  const char *change = "\"credential_type\":\"password\",\"change_type\":\"update\"";
+  free(stub_put(stub, ev("credential_change"), dora, change, NULL, NULL, NULL));
+  must_poll(receiver);
+  if (ended.n != 0 || !iya_wsfed_receiver_is_tracked(receiver, "L-d1")) die("credential-change ended a session by default");
+  iya_wsfed_receiver_end_on(receiver, ev("credential_change"), 1);
+  free(stub_put(stub, ev("credential_change"), dora, change, NULL, NULL, NULL));
+  must_poll(receiver);
+  if (ended.n != 1 || ended.counts[0] != 1 || strcmp(ended.ids[0][0], "L-d1") != 0) dief("end_on: ended %d", ended.n);
+  if (iya_wsfed_receiver_is_tracked(receiver, "L-d1")) die("the ended session is still tracked");
+  if (!iya_wsfed_receiver_is_tracked(receiver, "L-e1")) die("another person's session went");
+  iya_wsfed_receiver_end_on(receiver, ev("credential_change"), 0);
+  track_login(receiver, "L-d2", "dora", "IDP-D2");
+  free(stub_put(stub, ev("credential_change"), dora, change, NULL, NULL, NULL));
+  must_poll(receiver);
+  if (ended.n != 1 || !iya_wsfed_receiver_is_tracked(receiver, "L-d2")) die("end_on 0 did not opt the event out");
+  iya_wsfed_receiver_free(receiver);
+  free(dora);
+  pthread_mutex_destroy(&ended.mu);
+  stub_close(stub, server);
+}
+
 void TestForgedSetsAreReported(void) {
   iya_http_server *server = NULL;
   Stub *stub = stub_open(&server);

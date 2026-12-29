@@ -31,18 +31,23 @@ What this library does **not** do, because it caches no tokens: key providers fo
 
 After an upgrade nothing persists to change: both caches live only in memory and start empty.
 
+## Upgrading from 0.3
+
+- **The C++ ABI changed**: `SignalsReceiver::Options` gained `also_end_on`, `idle_timeout_sec` and `absolute_lifetime_sec`, and `SignalsReceiver` gained `EndOn` and `SetSessionLifetimes`. Rebuild everything that includes `iya/wsfed.hpp`. The C API only gained functions.
+- Nothing persisted changes: both caches live in memory and start empty.
+
 ## The opt-in hardening
 
 `iya::wsfed::HardenProcess(flags)` (`iya_wsfed_harden_process`) is for the application to call, once, at start:
 
 | Flag | Effect |
 |---|---|
-| `kHardenNoDumps` (`IYA_WSFED_HARDEN_NO_DUMPS`) | `prctl(PR_SET_DUMPABLE, 0)`: no core dump, and no `ptrace` attach by the same user |
+| `kHardenNoDumps` (`IYA_WSFED_HARDEN_NO_DUMPS`) | `prctl(PR_SET_DUMPABLE, 0)`: no core dump, and no `ptrace` attach by the same user. Linux only; elsewhere it reports "not supported on this platform" |
 | `kHardenNoCoreFiles` (`IYA_WSFED_HARDEN_NO_CORE_FILES`) | `setrlimit(RLIMIT_CORE, 0)` |
-| `kHardenLockKeys` (`IYA_WSFED_HARDEN_LOCK_KEYS`) | every cache key made afterwards is locked into memory (`mlock`) |
+| `kHardenLockKeys` (`IYA_WSFED_HARDEN_LOCK_KEYS`) | makes OpenSSL's secure heap (`CRYPTO_secure_malloc_init`, 64 KiB) unless the application already has: one arena with guard pages, locked into memory and on Linux excluded from core dumps (`MADV_DONTDUMP`); every cache key made afterwards is held there |
 
 A step that fails is reported (``failure` "config"`, or `-1` with `err` set) and the others still apply.
 
 ## Tests
 
-`tests/concurrency.cpp`: `tc_envelope`, `tc_lifetimes` (including that the defaults track), `tc_redaction`, `tc_hardening` (the C++ and C helpers) and `tc_concurrency_sealed_index` (eight threads started together over ten rounds); the existing `concurrency_one_response_signs_in_once` covers the hashed replay cache. The test stage runs them under ThreadSanitizer.
+`tests/concurrency.cpp`: `tc_envelope`, `tc_lifetimes` (including that the defaults track), `tc_redaction`, `tc_hardening` (the C++ and C helpers) and `tc_concurrency_sealed_index` (eight threads started together over ten rounds); the existing `concurrency_one_response_signs_in_once` covers the hashed replay cache; `TestEndOnAddsAnEndingEvent` in `tests/cases.c` covers the C calls, including that `credential-change` ends nothing until it is opted in, and a clamped lifetime. The test stage runs them under ThreadSanitizer.
