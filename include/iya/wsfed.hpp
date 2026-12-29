@@ -223,8 +223,9 @@ class SignalsReceiver {
     // or identifier-changed. Empty by default.
     std::vector<std::string> also_end_on;
     // A tracked session idle this long, or this old, is no longer tracked
-    // (docs/token-cache.md). 0 turns either off.
-    int64_t idle_timeout_sec = 86400;
+    // (docs/token-cache.md). 0 turns either off; the idle timeout is off by
+    // default.
+    int64_t idle_timeout_sec = 0;
     int64_t absolute_lifetime_sec = 2592000;
 #if IYA_WSFED_PEP
     // Non-owning. Events and the application subject are asked only when

@@ -359,7 +359,7 @@ class SessionIndex {
   tokencache::SecretKey index_key_ = tokencache::SecretKey::Random();
   std::map<std::string, Held> sessions_;
   int max_ = 100000;
-  int64_t idle_ms_ = 86400LL * 1000;
+  int64_t idle_ms_ = 0;
   int64_t absolute_ms_ = 2592000LL * 1000;
 };
 

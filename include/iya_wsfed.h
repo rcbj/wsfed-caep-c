@@ -186,8 +186,8 @@ int iya_wsfed_receiver_is_tracked(const iya_wsfed_receiver *receiver, const char
 /* The receiver's session index and the opt-in hardening (docs/token-cache.md).
    iya_wsfed_receiver_end_on: whether event_type also ends the sessions it
    names (1) or not (0). iya_wsfed_receiver_set_session_lifetimes: the idle
-   timeout and absolute lifetime in seconds (defaults 86400 and 2592000; 0
-   turns one off). iya_wsfed_harden_process: IYA_WSFED_HARDEN_NO_DUMPS is
+   timeout and absolute lifetime in seconds (defaults 0, off, and 2592000;
+   0 turns one off). iya_wsfed_harden_process: IYA_WSFED_HARDEN_NO_DUMPS is
    prctl(PR_SET_DUMPABLE, 0), IYA_WSFED_HARDEN_NO_CORE_FILES is
    setrlimit(RLIMIT_CORE, 0), IYA_WSFED_HARDEN_LOCK_KEYS locks every cache key
    made afterwards into memory (mlock); 0, or -1 naming the step that failed
