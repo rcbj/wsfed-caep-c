@@ -558,11 +558,10 @@ JwsVerified VerifyCompactJws(const std::string &token, const std::string &keys_j
   try {
     header = parse_jose_json(header_raw);
     payload = parse_jose_json(payload_raw);
+  } catch (const json_depth_failure &e) {
+    fail("signature", std::string("the SET's header or payload: ") + e.what());
   } catch (const failure &e) {
-    std::string why = e.what();
-    // The one parse failure worth naming; the rest are "not JSON".
-    if (why.find("nesting is limited") != std::string::npos) fail("signature", "the SET's header or payload: " + why);
-    fail("signature", "the SET's header or payload is not JSON");
+    fail("signature", std::string("the SET's header or payload is not JSON: ") + e.what());
   }
   if (header.type != Json::Object || payload.type != Json::Object) fail("signature", "the SET's header or payload is not JSON");
   if (json_names::has_duplicate(header_raw) || json_names::has_duplicate(payload_raw)) {
