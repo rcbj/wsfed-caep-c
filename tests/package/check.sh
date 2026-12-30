@@ -37,6 +37,10 @@ find /tmp/pkg-static -name "lib${stem}.a" | grep -q . || fail "static: no lib${s
 find /tmp/pkg-shared -name "lib${stem}.so.*" | grep -q . || fail "shared: no lib${stem}.so.*"
 [ -z "$(find /tmp/pkg-shared -name '*.a')" ] || fail "shared: a static archive was installed"
 [ ! -d /tmp/pkg-shared/bin ] || fail "shared: programs were installed with the library alone"
+# A source build and install carries no test hook (IYA_WSFED_TEST_HOOKS is off).
+for so in $(find /tmp/pkg-shared -name "lib${stem}.so*" -type f); do
+  ! nm -D "$so" | grep -q test_take_if || fail "shared: $so exports a test hook"
+done
 
 for kind in static shared; do
   cmake -S tests/package -B "/tmp/consumer-$kind" -DCMAKE_PREFIX_PATH="/tmp/pkg-$kind" \
