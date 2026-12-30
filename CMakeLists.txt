@@ -272,6 +272,7 @@ set(CRYPTO_TABLE_CASES
   TestNonCanonicalBase64urlIsRefused
   TestPssSaltIsHashLength
   TestDuplicateMemberNameIsRefused
+  TestDeepNestingIsRefused
   TestXmlProviderRefusesAKeyItCannotUse
   TestSignatureMethodWithAChildIsRefused)
 foreach(name ${CRYPTO_TABLE_CASES})

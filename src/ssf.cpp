@@ -361,6 +361,8 @@ SubjectView SubjectOf(const std::string &sub_json, const std::string &issuer) {
 }
 
 JwsVerified VerifyCompactJws(const std::string &token, const std::string &keys_json) {
+  // A token over 1 MiB is refused before anything in it is decoded or parsed.
+  if (token.size() > (static_cast<size_t>(1) << 20)) fail("signature", "the SET is longer than 1 MiB");
   auto parts_split = [](const std::string &s) {
     std::vector<std::string> out;
     size_t i = 0;
