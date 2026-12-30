@@ -170,7 +170,8 @@ class Transmitter {
   std::string put(const std::string &event_uri, const std::string &sub_json) {
     std::string jti = random_id();
     std::string header = "{\"alg\":\"RS256\",\"typ\":\"secevent+jwt\"}";
-    std::string payload = "{\"iss\":\"" + base + "\",\"aud\":\"my-app\",\"jti\":\"" + jti + "\",\"iat\":1,\"sub_id\":" +
+    std::string payload = "{\"iss\":\"" + base + "\",\"aud\":\"my-app\",\"jti\":\"" + jti + "\",\"iat\":" +
+                          std::to_string(static_cast<long long>(std::time(nullptr))) + ",\"sub_id\":" +
                           sub_json + ",\"events\":{\"" + event_uri + "\":{\"event_timestamp\":1}}}";
     std::string input = iya::wsfed::b64url_encode(reinterpret_cast<const unsigned char *>(header.data()), header.size()) + "." +
                         iya::wsfed::b64url_encode(reinterpret_cast<const unsigned char *>(payload.data()), payload.size());

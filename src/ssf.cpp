@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <functional>
 #include <limits>
+#include <list>
+#include <map>
 #include <optional>
 #include <thread>
 
@@ -211,6 +213,8 @@ class SessionIndex {
     int64_t created_ms = 0;
     int64_t last_used_ms = 0;
     std::string sealed;
+    // Where the row is in order_, oldest first.
+    std::list<std::string>::iterator pos;
   };
 
  public:
@@ -236,20 +240,24 @@ class SessionIndex {
     held.sealed = tokencache::Seal(key_, "memory", kNs, slot, plain);
     tokencache::Wipe(plain);
     std::lock_guard<std::mutex> lock(mu_);
-    if (static_cast<int>(sessions_.size()) >= max_ && !sessions_.count(slot)) {
-      // Dead rows go first; only then the first key.
+    auto again = sessions_.find(slot);
+    if (again != sessions_.end()) erase(again);
+    if (static_cast<int>(sessions_.size()) >= max_) {
+      // Dead rows go first; only then the oldest.
       for (auto it = sessions_.begin(); it != sessions_.end();) {
-        if (!live(it->second, held.created_ms)) it = sessions_.erase(it);
+        if (!live(it->second, held.created_ms)) it = erase(it);
         else ++it;
       }
-      while (static_cast<int>(sessions_.size()) >= max_ && !sessions_.empty()) sessions_.erase(sessions_.begin());
+      while (static_cast<int>(sessions_.size()) >= max_ && !order_.empty()) erase(sessions_.find(order_.front()));
     }
+    held.pos = order_.insert(order_.end(), slot);
     sessions_[slot] = std::move(held);
   }
   void remove(const std::string &id) {
     std::string slot = hash("wsfed-session-id", id);
     std::lock_guard<std::mutex> lock(mu_);
-    sessions_.erase(slot);
+    auto found = sessions_.find(slot);
+    if (found != sessions_.end()) erase(found);
   }
   std::vector<std::string> by_person(const std::string &person) {
     std::string want = hash("wsfed-person", person);
@@ -312,16 +320,44 @@ class SessionIndex {
     if (found == sessions_.end()) return std::nullopt;
     std::optional<Session> session = open(slot, found->second);
     if (!session) {
-      sessions_.erase(found);
+      erase(found);
       return std::nullopt;
     }
     if (session->subject_key() != key) return std::nullopt;
-    sessions_.erase(found);
+    erase(found);
     return session;
+  }
+  // Removes and returns id's session, whatever its subject.
+  std::optional<Session> take(const std::string &id) {
+    std::string slot = hash("wsfed-session-id", id);
+    std::lock_guard<std::mutex> lock(mu_);
+    auto found = sessions_.find(slot);
+    if (found == sessions_.end()) return std::nullopt;
+    std::optional<Session> session = open(slot, found->second);
+    erase(found);
+    return session;
+  }
+  // Those of ids whose session began at or before cut_ms; one with no known
+  // start time counts as covered.
+  std::vector<std::string> created_at_or_before(const std::vector<std::string> &ids, int64_t cut_ms) {
+    std::vector<std::string> out;
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto &id : ids) {
+      auto found = sessions_.find(hash("wsfed-session-id", id));
+      if (found == sessions_.end() || found->second.created_ms <= 0 || found->second.created_ms <= cut_ms)
+        out.push_back(id);
+    }
+    return out;
   }
 
  private:
   static constexpr const char *kNs = "wsfed-session";
+
+  // Erases a row and its place in order_; mu_ is held.
+  std::map<std::string, Held>::iterator erase(std::map<std::string, Held>::iterator it) {
+    order_.erase(it->second.pos);
+    return sessions_.erase(it);
+  }
 
   std::string hash(const char *what, const std::string &value) const { return tokencache::SlotKey(&index_key_, what, value); }
 
@@ -371,7 +407,7 @@ class SessionIndex {
     int64_t now = now_ms();
     for (auto it = sessions_.begin(); it != sessions_.end();) {
       if (!live(it->second, now)) {
-        it = sessions_.erase(it);
+        it = erase(it);
         continue;
       }
       if (match(it->second)) {
@@ -387,6 +423,7 @@ class SessionIndex {
   tokencache::SecretKey key_ = tokencache::SecretKey::Random();
   tokencache::SecretKey index_key_ = tokencache::SecretKey::Random();
   std::map<std::string, Held> sessions_;
+  std::list<std::string> order_;
   int max_ = 100000;
   int64_t idle_ms_ = 0;
   int64_t absolute_ms_ = 2592000LL * 1000;
@@ -749,6 +786,16 @@ struct SignalsReceiver::Impl {
       if (others.empty()) subject_call(false, *taken);
       return;
     }
+    // Re-tracked under another subject eight times while being looked at:
+    // the session still goes, whatever its subject now is.
+    note("warn", "ssf: a tracked session kept changing subject while being ended; it is removed anyway");
+    auto taken = index.take(local_id);
+    if (!taken) return;
+    SubjectLocks::Held held(subject_locks, taken->subject_key());
+    std::vector<std::string> others;
+    if (!taken->person.empty()) others = index.by_person(taken->person);
+    else if (!taken->email.empty()) others = index.by_email(taken->email);
+    if (others.empty()) subject_call(false, *taken);
   }
 
   void add_application_subject() {
@@ -953,7 +1000,11 @@ struct SignalsReceiver::Impl {
     return {};
   }
 
+  // The clock tolerance a SET's time is given against a session's start.
+  static constexpr int64_t kSignalClockToleranceMs = 60000;
+
   void handle(const std::string &jti, const std::string &token) {
+    const int64_t arrived_ms = now_ms();
     Json keyset = jwks(false);
     JwsVerified verified;
     try {
@@ -1015,7 +1066,16 @@ struct SignalsReceiver::Impl {
       }
       SubjectView subject;
       if (sub && sub->type == Json::Object) subject = SubjectOf(json_dump(*sub), issuer);
-      auto sessions = sessions_for(event_kv.first, subject);
+      // Only sessions that began at or before the event (the earlier of its
+      // iat and its arrival, plus the clock tolerance) are ended: a SET that
+      // arrives late does not end a sign-in made after it.
+      int64_t since_ms = arrived_ms;
+      if (const Json *iat = payload.get("iat")) {
+        double n = 0;
+        if (iat->type == Json::Number && json_as_float(*iat, n) && n > 0 && n * 1000 < static_cast<double>(since_ms))
+          since_ms = static_cast<int64_t>(n * 1000);
+      }
+      auto sessions = index.created_at_or_before(sessions_for(event_kv.first, subject), since_ms + kSignalClockToleranceMs);
       bool ends = false;
       {
         std::lock_guard<std::mutex> lock(end_on_mu);
@@ -1036,7 +1096,15 @@ struct SignalsReceiver::Impl {
       if (ends) {
         // The library's own removals first, then the application's: a
         // callback that throws cannot keep a row this receiver tracks.
-        for (const auto &local : sessions) forget(local);
+        // Each on its own: one that fails is logged and the rest still go,
+        // so on_end hears of every session already forgotten.
+        for (const auto &local : sessions) {
+          try {
+            forget(local);
+          } catch (const std::exception &ex) {
+            note("error", std::string("ssf: forgetting a tracked session failed: ") + ex.what());
+          }
+        }
         try {
           on_end(sessions, event);
         } catch (const std::exception &ex) {

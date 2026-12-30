@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static char *aprintf(const char *fmt, ...) {
@@ -400,6 +401,9 @@ static char *event_body(const char *fields) {
   return aprintf("{\"event_timestamp\":1,%s}", fields);
 }
 
+// Seconds added to now for a queued SET's iat.
+static long long g_iat_offset = 0;
+
 static char *stub_put(Stub *stub, const char *event_uri, const char *sub_json, const char *fields, EVP_PKEY *key,
                       const char *aud, const char *iss) {
   unsigned char rnd[16];
@@ -408,8 +412,8 @@ static char *stub_put(Stub *stub, const char *event_uri, const char *sub_json, c
   char *inner = event_body(fields);
   const char *use_aud = aud && aud[0] ? aud : "my-app";
   const char *use_iss = iss && iss[0] ? iss : stub->base;
-  char *payload = aprintf("{\"iss\":\"%s\",\"aud\":\"%s\",\"jti\":\"%s\",\"iat\":1,\"sub_id\":%s,\"events\":{\"%s\":%s}}",
-                          use_iss, use_aud, jti, sub_json, event_uri, inner);
+  char *payload = aprintf("{\"iss\":\"%s\",\"aud\":\"%s\",\"jti\":\"%s\",\"iat\":%lld,\"sub_id\":%s,\"events\":{\"%s\":%s}}",
+                          use_iss, use_aud, jti, (long long)time(NULL) + g_iat_offset, sub_json, event_uri, inner);
   char *token = sign_jws(payload, key ? key : stub->key, NULL);
   pthread_mutex_lock(&stub->mu);
   if (stub->nqueue >= QMAX) die("queue");
@@ -665,6 +669,38 @@ void TestAccountEventEndsEverySession(void) {
       stub_close(stub, server);
     }
   }
+}
+
+// A SET that arrives late ends only the sessions begun at or before its iat
+// plus 60 s: a sign-in made after it stays.
+void TestLateSetKeepsLaterSignIn(void) {
+  iya_http_server *server = NULL;
+  Stub *stub = stub_open(&server);
+  EndState ended;
+  memset(&ended, 0, sizeof ended);
+  pthread_mutex_init(&ended.mu, NULL);
+  iya_wsfed_receiver *receiver = must_receiver(stub->base, remember_end, &ended, NULL, NULL);
+  must_start(receiver);
+  iya_wsfed_receiver_stop(receiver);
+  track_login(receiver, "L-h1", "hal", "IDP-H1");
+  char *subject = aprintf("{\"format\":\"iss_sub\",\"iss\":\"%s\",\"sub\":\"urn:uuid:hal\"}", stub->base);
+  g_iat_offset = -120;
+  char *late = stub_put(stub, ev("account_disabled"), subject, NULL, NULL, NULL, NULL);
+  g_iat_offset = 0;
+  must_poll(receiver);
+  if (!stub_has(stub, 0, late)) die("the late SET was not acknowledged");
+  if (!iya_wsfed_receiver_is_tracked(receiver, "L-h1")) die("a late SET ended a sign-in made after it");
+  if (ended.n != 0) die("on_end was called for a late SET");
+  char *now = stub_put(stub, ev("account_disabled"), subject, NULL, NULL, NULL, NULL);
+  must_poll(receiver);
+  if (!stub_has(stub, 0, now)) die("the SET was not acknowledged");
+  if (iya_wsfed_receiver_is_tracked(receiver, "L-h1")) die("a SET issued after the sign-in did not end it");
+  free(late);
+  free(now);
+  free(subject);
+  iya_wsfed_receiver_free(receiver);
+  pthread_mutex_destroy(&ended.mu);
+  stub_close(stub, server);
 }
 
 void TestForgedSetsAreReported(void) {

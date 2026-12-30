@@ -185,6 +185,7 @@ set(WSFED_CASES
   TestPollStreamEndsTheNamedSessions
   TestEndOnAddsAnEndingEvent
   TestAccountEventEndsEverySession
+  TestLateSetKeepsLaterSignIn
   TestForgedSetsAreReported
   TestEventCatalog
   TestHandlerAndOnEndErrorsAreStillAcknowledged

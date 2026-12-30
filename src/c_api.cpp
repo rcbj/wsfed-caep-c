@@ -786,7 +786,12 @@ int iya_wsfed_receiver_is_tracked(const iya_wsfed_receiver *receiver, const char
 
 void iya_wsfed_receiver_end_on(iya_wsfed_receiver *receiver, const char *event_type, int ends) {
   if (!receiver || !event_type) return;
-  reinterpret_cast<ReceiverBox *>(receiver)->receiver.EndOn(event_type, ends != 0);
+  try {
+    reinterpret_cast<ReceiverBox *>(receiver)->receiver.EndOn(event_type, ends != 0);
+  } catch (const std::exception &ex) {
+    // Out of memory, say: no C++ exception crosses into C.
+    std::fprintf(stderr, "wsfed: error: iya_wsfed_receiver_end_on: %s\n", ex.what());
+  }
 }
 
 void iya_wsfed_receiver_set_session_lifetimes(iya_wsfed_receiver *receiver, long long idle_timeout_sec,
