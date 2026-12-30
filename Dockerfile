@@ -19,10 +19,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 git \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
-RUN cmake -S . -B build -DIYA_WSFED_PEP=ON && cmake --build build && ctest --test-dir build --output-on-failure
+RUN cmake -S . -B build -DIYA_WSFED_PEP=ON -DIYA_WSFED_TEST_HOOKS=ON && cmake --build build && ctest --test-dir build --output-on-failure
 # The install script's Iya-Transaction-ID handling, against a stubbed HTTP layer.
 RUN python3 scripts/test_configure_transactions.py
-RUN cmake -S . -B build-tsan -DIYA_WSFED_PEP=ON -DCMAKE_BUILD_TYPE=Debug \
+RUN cmake -S . -B build-tsan -DIYA_WSFED_PEP=ON -DIYA_WSFED_TEST_HOOKS=ON -DCMAKE_BUILD_TYPE=Debug \
       "-DCMAKE_C_FLAGS=-fsanitize=thread -g -O1" "-DCMAKE_CXX_FLAGS=-fsanitize=thread -g -O1" \
       -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread -DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=thread \
     && cmake --build build-tsan \
@@ -32,7 +32,7 @@ RUN sh tests/package/check.sh iya_wsfed iya_wsfed IYA_WSFED
 # The same library without the embedded PEP (-DIYA_WSFED_PEP=OFF): it builds
 # without iya-pep-c, its suite runs (a pep section is refused at load), and its
 # installed package names no iya_pep.
-RUN cmake -S . -B build-nopep -DIYA_WSFED_PEP=OFF && cmake --build build-nopep \
+RUN cmake -S . -B build-nopep -DIYA_WSFED_PEP=OFF -DIYA_WSFED_TEST_HOOKS=ON && cmake --build build-nopep \
  && ctest --test-dir build-nopep --output-on-failure \
  && CHECK_CMAKE_ARGS=-DIYA_WSFED_PEP=OFF sh tests/package/check.sh iya_wsfed iya_wsfed IYA_WSFED build-nopep \
  && ! find /tmp/pkg-static /tmp/pkg-shared -name 'libiya_pep*' | grep -q . \

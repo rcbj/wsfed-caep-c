@@ -1190,7 +1190,7 @@ struct SignalsReceiver::Impl {
         }
       }
     }
-    if (!failed.empty()) failed_removal(jti, payload, std::move(failed));
+    if (!failed.empty()) failed_removal(jti, payload, std::move(failed), arrived_ms);
     else forget_failure(jti);
   }
 
@@ -1200,9 +1200,12 @@ struct SignalsReceiver::Impl {
   // is refused and the removal goes on the local retry list, which every
   // poll tries until it succeeds or reaches its deadline (the bound plus the
   // absolute lifetime, 30 days when off, plus 60 s, from the first failure).
-  void failed_removal(const std::string &jti, const Json &payload, std::vector<LocalRetry> failed) {
+  void failed_removal(const std::string &jti, const Json &payload, std::vector<LocalRetry> failed,
+                      int64_t arrived_ms) {
     int64_t now = now_ms();
-    int64_t first = now;
+    // A first failure is recorded at the SET's arrival, the time its cut-off
+    // is taken from.
+    int64_t first = arrived_ms;
     bool evicted = false;
     {
       std::lock_guard<std::mutex> lock(mu);
@@ -1223,7 +1226,7 @@ struct SignalsReceiver::Impl {
           evicted_failures.insert(gone);
           evicted_order.push_back(gone);
         }
-        first_failure[jti] = now;
+        first_failure[jti] = arrived_ms;
         first_failure_order.push_back(jti);
       }
     }
@@ -1507,10 +1510,12 @@ SignalsReceiver::SignalsReceiver(std::string transmitter, EndFn on_end, Options 
   impl_->index.set_lifetimes(options.idle_timeout_sec, options.absolute_lifetime_sec);
   {
     constexpr int64_t kMaxSec = std::numeric_limits<int64_t>::max() / 4000;
+    constexpr int64_t kMaxClockToleranceSec = 3600;
     int64_t bound = options.removal_retry_sec < 0 ? 0 : std::min(options.removal_retry_sec, kMaxSec);
     impl_->removal_retry_ms = bound * 1000;
-    int64_t tolerance = options.retry_clock_tolerance_sec < 0 ? 0 : std::min(options.retry_clock_tolerance_sec, kMaxSec);
-    impl_->clock_tolerance_ms = tolerance * 1000;
+    if (options.retry_clock_tolerance_sec < 0 || options.retry_clock_tolerance_sec > kMaxClockToleranceSec)
+      fail("config", "retry_clock_tolerance_sec must be from 0 to 3600");
+    impl_->clock_tolerance_ms = options.retry_clock_tolerance_sec * 1000;
   }
   if (options.poll_interval_ms > 0) impl_->poll_interval_ms = options.poll_interval_ms;
   if (options.max_events > 0) impl_->max_events = options.max_events;

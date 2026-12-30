@@ -20,6 +20,10 @@ else()
 endif()
 option(IYA_WSFED_BUILD_TESTS "Build the tests" ${IYA_WSFED_TOP_LEVEL})
 option(IYA_WSFED_BUILD_PROGRAMS "Build the demo and the command-line programs" ${IYA_WSFED_TOP_LEVEL})
+# The test hooks (src/detail.hpp) and the tests that use them. Off by
+# default, so a source build and install carries no hook; only the CI and
+# Docker test stages turn it on.
+option(IYA_WSFED_TEST_HOOKS "Build the test hooks into the library (tests only)" OFF)
 # The embedded iya-sts PEP (iya-pep-c), as the Rust library's optional `pep`
 # feature. Off builds the library without iya-pep-c, and a configuration with
 # a pep section is then refused at load.
@@ -142,8 +146,9 @@ install(TARGETS wsfed-caep wsfed-demo RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR
 endif()
 
 if(IYA_WSFED_BUILD_TESTS)
-  # The test hooks (src/detail.hpp) exist only in a build with the tests.
-  target_compile_definitions(iya_wsfed PRIVATE IYA_WSFED_TEST_HOOKS)
+  if(IYA_WSFED_TEST_HOOKS)
+    target_compile_definitions(iya_wsfed PRIVATE IYA_WSFED_TEST_HOOKS)
+  endif()
 add_executable(wsfed_tests tests/harness.c tests/suite.c tests/cases.c tests/trust.c)
 target_link_libraries(wsfed_tests PRIVATE iya_wsfed_demo iya_wsfed OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 target_include_directories(wsfed_tests PRIVATE include)
@@ -224,7 +229,9 @@ endforeach()
 # The concurrency suite (tests/concurrency.cpp): one ctest per concurrency_* case.
 add_executable(wsfed_concurrency tests/concurrency.cpp)
 target_link_libraries(wsfed_concurrency PRIVATE iya_wsfed_demo iya_wsfed OpenSSL::Crypto Threads::Threads)
-target_compile_definitions(wsfed_concurrency PRIVATE IYA_WSFED_TEST_HOOKS)
+if(IYA_WSFED_TEST_HOOKS)
+  target_compile_definitions(wsfed_concurrency PRIVATE IYA_WSFED_TEST_HOOKS)
+endif()
 target_include_directories(wsfed_concurrency PRIVATE include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 set(CONCURRENCY_CASES
   concurrency_receiver_destroyed_from_its_own_handler
@@ -244,9 +251,11 @@ set(CONCURRENCY_CASES
   tc_hardening
   tc_concurrency_sealed_index
   ssf_repeated_member_refused
-  ssf_lost_take_is_a_removal_failure
-  ssf_redelivery_keeps_sign_in_after_first_failure
+  ssf_tolerance_is_bounded
 )
+if(IYA_WSFED_TEST_HOOKS)
+  list(APPEND CONCURRENCY_CASES ssf_lost_take_is_a_removal_failure ssf_redelivery_keeps_sign_in_after_first_failure)
+endif()
 foreach(case ${CONCURRENCY_CASES})
   add_test(NAME ${case} COMMAND wsfed_concurrency ${case})
   set_tests_properties(${case} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 120)

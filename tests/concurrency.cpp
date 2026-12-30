@@ -605,6 +605,7 @@ void concurrency_track_and_untrack_of_one_person() {
   expect(wrong == 0, std::to_string(wrong) + " of " + std::to_string(rounds) + " rounds left a tracked person removed at the transmitter");
 }
 
+#ifdef IYA_WSFED_TEST_HOOKS
 // A session whose removal keeps losing (the test hook) is a removal failure:
 // it stays tracked, the SET is not acknowledged within the bound and on_end
 // is not told; past the bound the SET is refused, and the retry removes the
@@ -684,6 +685,35 @@ void ssf_redelivery_keeps_sign_in_after_first_failure() {
     expect(ended == std::vector<std::string>{"R-before"}, "on_end hears only of the session removed");
   }
   receiver.Stop();
+}
+
+#endif  // IYA_WSFED_TEST_HOOKS
+
+// retry_clock_tolerance_sec is from 0 to 3600.
+void ssf_tolerance_is_bounded() {
+  Transmitter tx;
+  for (int64_t value : {int64_t(-1), int64_t(3601)}) {
+    SignalsReceiver::Options options = quiet_options(600000, false);
+    options.retry_clock_tolerance_sec = value;
+    bool refused = false;
+    try {
+      SignalsReceiver receiver(tx.base, no_end, options);
+    } catch (const iya::wsfed::failure &ex) {
+      refused = ex.code == "config";
+    }
+    expect(refused, "retry_clock_tolerance_sec " + std::to_string(value) + " is refused");
+  }
+  for (int64_t value : {int64_t(0), int64_t(3600)}) {
+    SignalsReceiver::Options options = quiet_options(600000, false);
+    options.retry_clock_tolerance_sec = value;
+    bool made = true;
+    try {
+      SignalsReceiver receiver(tx.base, no_end, options);
+    } catch (const std::exception &) {
+      made = false;
+    }
+    expect(made, "retry_clock_tolerance_sec " + std::to_string(value) + " is accepted");
+  }
 }
 
 // --- finding: the C getters return per-call copies -------------------------
@@ -1017,8 +1047,11 @@ const Case kCases[] = {
     {"tc_hardening", tc_hardening},
     {"tc_concurrency_sealed_index", tc_concurrency_sealed_index},
     {"ssf_repeated_member_refused", ssf_repeated_member_refused},
+    {"ssf_tolerance_is_bounded", ssf_tolerance_is_bounded},
+#ifdef IYA_WSFED_TEST_HOOKS
     {"ssf_lost_take_is_a_removal_failure", ssf_lost_take_is_a_removal_failure},
     {"ssf_redelivery_keeps_sign_in_after_first_failure", ssf_redelivery_keeps_sign_in_after_first_failure},
+#endif
 };
 
 }  // namespace
