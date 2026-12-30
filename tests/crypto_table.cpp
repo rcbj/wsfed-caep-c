@@ -323,8 +323,13 @@ void TestDeepNestingIsRefused() {
   };
   Outcome at64 = verify_set(jws_forge::sign("ML-DSA-44", key, header, nested(64)), key.jwks);
   check(at64.ok, "a payload nested 64 levels does not verify: " + at64.message);
-  check(!verify_set(jws_forge::sign("ML-DSA-44", key, header, nested(65)), key.jwks).ok,
-        "a payload nested 65 levels verified");
+  Outcome at65 = verify_set(jws_forge::sign("ML-DSA-44", key, header, nested(65)), key.jwks);
+  check(!at65.ok, "a payload nested 65 levels verified");
+  check(at65.message.find("nesting is limited to 64 levels") != std::string::npos,
+        "the refusal of 65 levels does not say why: " + at65.message);
+  Outcome lone = verify_set(jws_forge::sign("ML-DSA-44", key, header, "{\"a\":\"\\udc00\"}"), key.jwks);
+  check(!lone.ok && lone.message.find("unpaired surrogate") != std::string::npos,
+        "a lone surrogate is not refused as one: " + lone.message);
 }
 
 // The standard XML provider, handed a key it cannot use, refuses: verify
