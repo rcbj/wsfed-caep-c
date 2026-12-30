@@ -2,17 +2,27 @@
 # suite built with ThreadSanitizer (tests/tsan.sh). TSAN=required (CI) fails
 # the build where TSan cannot run; the default skips it out loud.
 # The demo image below does not run it.
-FROM debian:trixie AS test
-ARG TSAN=auto
+FROM debian:trixie AS deps
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake pkg-config libssl-dev libxml2-dev python3 git ca-certificates \
+    build-essential cmake pkg-config libssl-dev libxml2-dev libjansson-dev ca-certificates curl xz-utils \
+ && rm -rf /var/lib/apt/lists/*
+# The two standard cryptography libraries (src/crypto_table.cpp), libjwt 3.8.0
+# and xmlsec1 1.3.14, built from their release archives checked against pinned
+# SHA-256 sums (trixie packages libjwt 1.17 and xmlsec1 1.2.41). The script is
+# the one a consumer without such packages runs too.
+COPY scripts/build-crypto-deps.sh /tmp/build-crypto-deps.sh
+RUN sh /tmp/build-crypto-deps.sh /usr/local && rm /tmp/build-crypto-deps.sh
+
+FROM deps AS test
+ARG TSAN=auto
+RUN apt-get update && apt-get install -y --no-install-recommends python3 git \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
-RUN cmake -S . -B build -DIYA_WSFED_PEP=ON && cmake --build build && ctest --test-dir build --output-on-failure
+RUN cmake -S . -B build -DIYA_WSFED_PEP=ON -DIYA_WSFED_TEST_HOOKS=ON && cmake --build build && ctest --test-dir build --output-on-failure
 # The install script's Iya-Transaction-ID handling, against a stubbed HTTP layer.
 RUN python3 scripts/test_configure_transactions.py
-RUN cmake -S . -B build-tsan -DIYA_WSFED_PEP=ON -DCMAKE_BUILD_TYPE=Debug \
+RUN cmake -S . -B build-tsan -DIYA_WSFED_PEP=ON -DIYA_WSFED_TEST_HOOKS=ON -DCMAKE_BUILD_TYPE=Debug \
       "-DCMAKE_C_FLAGS=-fsanitize=thread -g -O1" "-DCMAKE_CXX_FLAGS=-fsanitize=thread -g -O1" \
       -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread -DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=thread \
     && cmake --build build-tsan \
@@ -22,7 +32,7 @@ RUN sh tests/package/check.sh iya_wsfed iya_wsfed IYA_WSFED
 # The same library without the embedded PEP (-DIYA_WSFED_PEP=OFF): it builds
 # without iya-pep-c, its suite runs (a pep section is refused at load), and its
 # installed package names no iya_pep.
-RUN cmake -S . -B build-nopep -DIYA_WSFED_PEP=OFF && cmake --build build-nopep \
+RUN cmake -S . -B build-nopep -DIYA_WSFED_PEP=OFF -DIYA_WSFED_TEST_HOOKS=ON && cmake --build build-nopep \
  && ctest --test-dir build-nopep --output-on-failure \
  && CHECK_CMAKE_ARGS=-DIYA_WSFED_PEP=OFF sh tests/package/check.sh iya_wsfed iya_wsfed IYA_WSFED build-nopep \
  && ! find /tmp/pkg-static /tmp/pkg-shared -name 'libiya_pep*' | grep -q . \
@@ -32,8 +42,11 @@ RUN cmake -S . -B build-nopep -DIYA_WSFED_PEP=OFF && cmake --build build-nopep \
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake pkg-config libssl-dev libxml2-dev wget git ca-certificates \
+    build-essential cmake pkg-config libssl-dev libxml2-dev libjansson-dev wget git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
+# libjwt and xmlsec1, as the deps stage built them.
+COPY --from=deps /usr/local /usr/local
+RUN ldconfig
 WORKDIR /src
 # Only what the build reads, so a new trust chain in demo/ does not rebuild the binaries.
 COPY CMakeLists.txt VERSION ./
@@ -41,11 +54,11 @@ COPY cmake cmake
 COPY include include
 COPY src src
 COPY tests tests
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DIYA_WSFED_PEP=ON \
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DIYA_WSFED_PEP=ON -DIYA_WSFED_BUILD_TESTS=OFF \
  && cmake --build build --target wsfed-caep wsfed-demo \
  && cmake --install build \
- && apt-get purge -y build-essential cmake pkg-config libssl-dev libxml2-dev \
- && apt-get install -y --no-install-recommends libssl3 libxml2 wget ca-certificates \
+ && apt-get purge -y build-essential cmake pkg-config libssl-dev libxml2-dev libjansson-dev \
+ && apt-get install -y --no-install-recommends libssl3 libxml2 libjansson4 wget ca-certificates \
  && apt-get autoremove -y \
  && rm -rf /var/lib/apt/lists/* /src
 WORKDIR /app

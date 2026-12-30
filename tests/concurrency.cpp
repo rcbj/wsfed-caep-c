@@ -8,8 +8,10 @@
 
 #include "b64.hpp"
 #include "demo.hpp"
+#include "detail.hpp"
 #include "iya/wsfed.hpp"
 #include "iya_wsfed.h"
+#include "token_cache.hpp"
 
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
@@ -33,6 +35,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -164,11 +167,13 @@ class Transmitter {
 
   std::string base;
 
-  // Queues a SET; returns its jti.
-  std::string put(const std::string &event_uri, const std::string &sub_json) {
+  // Queues a SET; returns its jti. with_iat false: a SET with no iat.
+  std::string put(const std::string &event_uri, const std::string &sub_json, bool with_iat = true) {
     std::string jti = random_id();
     std::string header = "{\"alg\":\"RS256\",\"typ\":\"secevent+jwt\"}";
-    std::string payload = "{\"iss\":\"" + base + "\",\"aud\":\"my-app\",\"jti\":\"" + jti + "\",\"iat\":1,\"sub_id\":" +
+    std::string payload = "{\"iss\":\"" + base + "\",\"aud\":\"my-app\",\"jti\":\"" + jti + "\"" +
+                          (with_iat ? ",\"iat\":" + std::to_string(static_cast<long long>(std::time(nullptr))) : std::string()) +
+                          ",\"sub_id\":" +
                           sub_json + ",\"events\":{\"" + event_uri + "\":{\"event_timestamp\":1}}}";
     std::string input = iya::wsfed::b64url_encode(reinterpret_cast<const unsigned char *>(header.data()), header.size()) + "." +
                         iya::wsfed::b64url_encode(reinterpret_cast<const unsigned char *>(payload.data()), payload.size());
@@ -176,6 +181,19 @@ class Transmitter {
     std::lock_guard<std::mutex> lock(mu_);
     sets_[jti] = token;
     return jti;
+  }
+
+  // True while jti is still queued: neither acknowledged nor refused.
+  bool pending(const std::string &jti) {
+    std::lock_guard<std::mutex> lock(mu_);
+    return sets_.count(jti) > 0;
+  }
+
+  // From now on the discovery document names jwks_uri twice, the first time
+  // with an address that does not answer.
+  void repeat_in_discovery() {
+    std::lock_guard<std::mutex> lock(mu_);
+    repeat_ = true;
   }
 
   void clear() {
@@ -212,7 +230,8 @@ class Transmitter {
     std::string path = target.substr(0, target.find('?'));
     std::lock_guard<std::mutex> lock(mu_);
     if (path == "/.well-known/ssf-configuration") {
-      return answer(200, "{\"issuer\":\"" + base + "\",\"jwks_uri\":\"" + base + "/jwks\",\"configuration_endpoint\":\"" + base +
+      return answer(200, "{\"issuer\":\"" + base + "\"," + (repeat_ ? "\"jwks_uri\":\"" + base + "/nowhere\"," : std::string()) +
+                             "\"jwks_uri\":\"" + base + "/jwks\",\"configuration_endpoint\":\"" + base +
                              "/ssf/stream\",\"delivery_methods_supported\":[\"urn:ietf:rfc:8936\"],\"add_subject_endpoint\":\"" +
                              base + "/ssf/subjects:add\",\"remove_subject_endpoint\":\"" + base + "/ssf/subjects:remove\"}");
     }
@@ -242,6 +261,7 @@ class Transmitter {
   std::string jwk_;
   std::mutex mu_;
   bool created_ = false;
+  bool repeat_ = false;
   std::map<std::string, std::string> sets_;
   std::vector<std::pair<std::string, std::string>> subject_calls_;
   std::unique_ptr<HttpServer> server_;
@@ -585,6 +605,117 @@ void concurrency_track_and_untrack_of_one_person() {
   expect(wrong == 0, std::to_string(wrong) + " of " + std::to_string(rounds) + " rounds left a tracked person removed at the transmitter");
 }
 
+#ifdef IYA_WSFED_TEST_HOOKS
+// A session whose removal keeps losing (the test hook) is a removal failure:
+// it stays tracked, the SET is not acknowledged within the bound and on_end
+// is not told; past the bound the SET is refused, and the retry removes the
+// session once it can.
+void ssf_lost_take_is_a_removal_failure() {
+  for (int past = 0; past < 2; past++) {
+    Transmitter tx;
+    std::mutex ended_mu;
+    std::vector<std::string> ended;
+    SignalsReceiver::Options options = quiet_options(600000, false);
+    if (past) options.removal_retry_sec = 0;
+    SignalsReceiver receiver(
+        tx.base,
+        [&](const std::vector<std::string> &sessions, const SignalEvent &) {
+          std::lock_guard<std::mutex> lock(ended_mu);
+          ended.insert(ended.end(), sessions.begin(), sessions.end());
+        },
+        options);
+    receiver.Start();
+    receiver.Track("L-lost", "n", "", "", "urn:uuid:lost", "");
+    iya::wsfed::test_take_if_always_loses(true);
+    std::string jti = tx.put("https://schemas.openid.net/secevent/risc/event-type/account-disabled",
+                             "{\"format\":\"iss_sub\",\"iss\":\"" + tx.base + "\",\"sub\":\"urn:uuid:lost\"}");
+    receiver.PollOnce();
+    receiver.PollOnce();
+    expect(receiver.IsTracked("L-lost"), "a session whose removal lost stays tracked");
+    {
+      std::lock_guard<std::mutex> lock(ended_mu);
+      expect(ended.empty(), "on_end is not told of a session that was not removed");
+    }
+    if (!past) {
+      expect(tx.pending(jti), "the SET is not acknowledged within the bound");
+    } else {
+      expect(!tx.pending(jti), "past the bound the SET is refused");
+      iya::wsfed::test_take_if_always_loses(false);
+      receiver.PollOnce();
+      expect(!receiver.IsTracked("L-lost"), "the local retry removes the session");
+      std::lock_guard<std::mutex> lock(ended_mu);
+      expect(ended.size() == 1 && ended[0] == "L-lost", "on_end is told by the retry");
+    }
+    iya::wsfed::test_take_if_always_loses(false);
+    receiver.Stop();
+  }
+}
+
+// A redelivery of a SET with no iat ends only sessions tracked before its
+// first failed delivery: a sign-in made since is kept.
+void ssf_redelivery_keeps_sign_in_after_first_failure() {
+  Transmitter tx;
+  std::mutex ended_mu;
+  std::vector<std::string> ended;
+  SignalsReceiver::Options options = quiet_options(600000, false);
+  options.retry_clock_tolerance_sec = 0;
+  SignalsReceiver receiver(
+      tx.base,
+      [&](const std::vector<std::string> &sessions, const SignalEvent &) {
+        std::lock_guard<std::mutex> lock(ended_mu);
+        ended.insert(ended.end(), sessions.begin(), sessions.end());
+      },
+      options);
+  receiver.Start();
+  receiver.Track("R-before", "n", "", "", "urn:uuid:rita", "");
+  iya::wsfed::test_take_if_always_loses(true);
+  std::string jti = tx.put("https://schemas.openid.net/secevent/risc/event-type/account-disabled",
+                           "{\"format\":\"iss_sub\",\"iss\":\"" + tx.base + "\",\"sub\":\"urn:uuid:rita\"}", false);
+  receiver.PollOnce();  // the first failure
+  iya::wsfed::test_take_if_always_loses(false);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  receiver.Track("R-after", "n", "", "", "urn:uuid:rita", "");
+  receiver.PollOnce();  // the redelivery
+  receiver.PollOnce();
+  expect(!receiver.IsTracked("R-before"), "the redelivery ends the earlier sign-in");
+  expect(receiver.IsTracked("R-after"), "a sign-in after the first failure is kept");
+  expect(!tx.pending(jti), "the SET is acknowledged once applied");
+  {
+    std::lock_guard<std::mutex> lock(ended_mu);
+    expect(ended == std::vector<std::string>{"R-before"}, "on_end hears only of the session removed");
+  }
+  receiver.Stop();
+}
+
+#endif  // IYA_WSFED_TEST_HOOKS
+
+// retry_clock_tolerance_sec is from 0 to 3600.
+void ssf_tolerance_is_bounded() {
+  Transmitter tx;
+  for (int64_t value : {int64_t(-1), int64_t(3601)}) {
+    SignalsReceiver::Options options = quiet_options(600000, false);
+    options.retry_clock_tolerance_sec = value;
+    bool refused = false;
+    try {
+      SignalsReceiver receiver(tx.base, no_end, options);
+    } catch (const iya::wsfed::failure &ex) {
+      refused = ex.code == "config";
+    }
+    expect(refused, "retry_clock_tolerance_sec " + std::to_string(value) + " is refused");
+  }
+  for (int64_t value : {int64_t(0), int64_t(3600)}) {
+    SignalsReceiver::Options options = quiet_options(600000, false);
+    options.retry_clock_tolerance_sec = value;
+    bool made = true;
+    try {
+      SignalsReceiver receiver(tx.base, no_end, options);
+    } catch (const std::exception &) {
+      made = false;
+    }
+    expect(made, "retry_clock_tolerance_sec " + std::to_string(value) + " is accepted");
+  }
+}
+
 // --- finding: the C getters return per-call copies -------------------------
 
 int c_end_ok(const iya_wsfed_event *, void *, char *, size_t) { return 0; }
@@ -654,6 +785,86 @@ void concurrency_session_index_is_shared() {
     for (int n = 0; n < 400; n++) {
       std::string local = "I-" + std::to_string(i) + "-" + std::to_string(n);
       if (receiver.IsTracked(local) != (n % 2 == 1)) die("session " + local + " has the wrong state");
+    }
+  }
+}
+
+// docs/token-cache.md: the envelope, lifetimes, the end-on option,
+// redaction and the hardening helper.
+void tc_envelope() {
+  using namespace iya::wsfed::tokencache;
+  SecretKey key = SecretKey::Random();
+  SecretKey other = SecretKey::Random();
+  std::string a = Seal(key, "memory", "wsfed-session", "slot-1", "secret");
+  expect(a != Seal(key, "memory", "wsfed-session", "slot-1", "secret"), "two seals of one value differ");
+  expect(a.find("secret") == std::string::npos, "the envelope does not carry the value");
+  std::string out;
+  expect(Open(key, "wsfed-session", "slot-1", a, out) && out == "secret", "the envelope opens");
+  expect(!Open(key, "wsfed-session", "slot-2", a, out), "not under another slot");
+  expect(!Open(key, "wsfed-replay", "slot-1", a, out), "not under another namespace");
+  expect(!Open(other, "wsfed-session", "slot-1", a, out), "not under another key");
+  std::string changed = a;
+  changed[changed.size() - 4] = changed[changed.size() - 4] == 'A' ? 'B' : 'A';
+  expect(!Open(key, "wsfed-session", "slot-1", changed, out), "a changed envelope does not open");
+}
+
+void tc_lifetimes() {
+  SignalsReceiver::Options options = quiet_options(60000, false);
+  options.absolute_lifetime_sec = 1;
+  options.idle_timeout_sec = 0;
+  SignalsReceiver receiver("http://127.0.0.1:9", no_end, options);
+  receiver.Track("L-1", "n", "", "IDP-1", "urn:uuid:alice", "Alice@Example.com");
+  expect(receiver.IsTracked("L-1"), "tracked");
+  expect(receiver.SessionsByPerson("urn:uuid:alice") == std::vector<std::string>{"L-1"}, "found by person");
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  expect(!receiver.IsTracked("L-1") && receiver.SessionsByPerson("urn:uuid:alice").empty(), "past the absolute lifetime");
+  receiver.SetSessionLifetimes(0, 0);
+  receiver.Track("L-2", "n", "", "IDP-2", "urn:uuid:alice", "");
+  expect(receiver.IsTracked("L-2"), "both lifetimes off");
+  SignalsReceiver defaults("http://127.0.0.1:9", no_end, quiet_options(60000, false));
+  defaults.Track("L-3", "n", "", "", "urn:uuid:bob", "");
+  expect(defaults.IsTracked("L-3"), "the defaults track");
+}
+
+void tc_redaction() {
+  iya::wsfed::KeyPairPem pair;
+  pair.private_key_pem = "-----BEGIN PRIVATE KEY-----\nsecretbytes\n-----END PRIVATE KEY-----\n";
+  pair.common_name = "rp";
+  std::ostringstream out;
+  out << pair;
+  expect(out.str().find("secretbytes") == std::string::npos && out.str().find("<redacted>") != std::string::npos, "the key is redacted");
+}
+
+void tc_hardening() {
+  iya::wsfed::HardenProcess(iya::wsfed::kHardenNoCoreFiles);
+  iya_wsfed_error err;
+  std::memset(&err, 0, sizeof err);
+  expect(iya_wsfed_harden_process(IYA_WSFED_HARDEN_NO_CORE_FILES, &err) == 0, "the C helper");
+}
+
+// Eight threads track, look up and untrack sessions of their own people for
+// ten rounds started together; a lookup never names another's session.
+void tc_concurrency_sealed_index() {
+  for (int round = 0; round < 10; round++) {
+    SignalsReceiver receiver("http://127.0.0.1:9", no_end, quiet_options(60000, false));
+    const int threads = 8;
+    Gate gate(threads);
+    std::atomic<int> wrong{0};
+    run_threads(threads, [&](int i) {
+      std::string me = "p" + std::to_string(i);
+      gate.arrive();
+      for (int n = 0; n < 50; n++) {
+        std::string local = me + "-" + std::to_string(n);
+        receiver.Track(local, "n", "", me + "-idp", me, "");
+        for (const auto &id : receiver.SessionsByPerson(me)) {
+          if (id.compare(0, me.size() + 1, me + "-") != 0) wrong++;
+        }
+        if (n % 2) receiver.Untrack(local);
+      }
+    });
+    expect(wrong.load() == 0, "a lookup named another person's session");
+    for (int i = 0; i < threads; i++) {
+      expect(receiver.SessionsByPerson("p" + std::to_string(i)).size() == 25, "each person keeps 25 sessions");
     }
   }
 }
@@ -791,6 +1002,28 @@ void concurrency_demo_idle_client_does_not_block_others() {
   app.Close();
 }
 
+// A transmitter answer that names a member twice is refused: Start fails on
+// such a discovery document, and succeeds on the same document without the
+// repeat.
+void ssf_repeated_member_refused() {
+  Transmitter tx;
+  {
+    SignalsReceiver plain(tx.base, no_end, quiet_options(60000, false));
+    plain.Start();
+    plain.Stop();
+  }
+  tx.repeat_in_discovery();
+  SignalsReceiver repeated(tx.base, no_end, quiet_options(60000, false));
+  bool refused = false;
+  try {
+    repeated.Start();
+  } catch (const std::exception &) {
+    refused = true;
+  }
+  expect(refused, "Start accepted a discovery document that names jwks_uri twice");
+  repeated.Stop();
+}
+
 struct Case {
   const char *name;
   void (*run)();
@@ -808,6 +1041,17 @@ const Case kCases[] = {
     {"concurrency_demo_revocation_ends_only_its_subject", concurrency_demo_revocation_ends_only_its_subject},
     {"concurrency_demo_serves_users_in_parallel", concurrency_demo_serves_users_in_parallel},
     {"concurrency_demo_idle_client_does_not_block_others", concurrency_demo_idle_client_does_not_block_others},
+    {"tc_envelope", tc_envelope},
+    {"tc_lifetimes", tc_lifetimes},
+    {"tc_redaction", tc_redaction},
+    {"tc_hardening", tc_hardening},
+    {"tc_concurrency_sealed_index", tc_concurrency_sealed_index},
+    {"ssf_repeated_member_refused", ssf_repeated_member_refused},
+    {"ssf_tolerance_is_bounded", ssf_tolerance_is_bounded},
+#ifdef IYA_WSFED_TEST_HOOKS
+    {"ssf_lost_take_is_a_removal_failure", ssf_lost_take_is_a_removal_failure},
+    {"ssf_redelivery_keeps_sign_in_after_first_failure", ssf_redelivery_keeps_sign_in_after_first_failure},
+#endif
 };
 
 }  // namespace

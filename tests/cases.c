@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static char *aprintf(const char *fmt, ...) {
@@ -400,6 +401,9 @@ static char *event_body(const char *fields) {
   return aprintf("{\"event_timestamp\":1,%s}", fields);
 }
 
+// Seconds added to now for a queued SET's iat.
+static long long g_iat_offset = 0;
+
 static char *stub_put(Stub *stub, const char *event_uri, const char *sub_json, const char *fields, EVP_PKEY *key,
                       const char *aud, const char *iss) {
   unsigned char rnd[16];
@@ -408,8 +412,8 @@ static char *stub_put(Stub *stub, const char *event_uri, const char *sub_json, c
   char *inner = event_body(fields);
   const char *use_aud = aud && aud[0] ? aud : "my-app";
   const char *use_iss = iss && iss[0] ? iss : stub->base;
-  char *payload = aprintf("{\"iss\":\"%s\",\"aud\":\"%s\",\"jti\":\"%s\",\"iat\":1,\"sub_id\":%s,\"events\":{\"%s\":%s}}",
-                          use_iss, use_aud, jti, sub_json, event_uri, inner);
+  char *payload = aprintf("{\"iss\":\"%s\",\"aud\":\"%s\",\"jti\":\"%s\",\"iat\":%lld,\"sub_id\":%s,\"events\":{\"%s\":%s}}",
+                          use_iss, use_aud, jti, (long long)time(NULL) + g_iat_offset, sub_json, event_uri, inner);
   char *token = sign_jws(payload, key ? key : stub->key, NULL);
   pthread_mutex_lock(&stub->mu);
   if (stub->nqueue >= QMAX) die("queue");
@@ -585,6 +589,122 @@ void TestPollStreamEndsTheNamedSessions(void) {
   stub_close(stub, server);
 }
 
+/* The default ending set is unchanged (credential-change ends nothing);
+   iya_wsfed_receiver_end_on opts an event in and back out; a huge lifetime
+   is clamped and still tracks. */
+void TestEndOnAddsAnEndingEvent(void) {
+  iya_http_server *server = NULL;
+  Stub *stub = stub_open(&server);
+  EndState ended;
+  memset(&ended, 0, sizeof ended);
+  pthread_mutex_init(&ended.mu, NULL);
+  iya_wsfed_receiver *receiver = must_receiver(stub->base, remember_end, &ended, NULL, NULL);
+  must_start(receiver);
+  iya_wsfed_receiver_stop(receiver);
+  /* 18446744073709552 s is 2^64 ms and 384 ms: unclamped, the product
+     wraps to 384 ms, and the row would be gone after half a second. */
+  iya_wsfed_receiver_set_session_lifetimes(receiver, 18446744073709552LL, 18446744073709552LL);
+  track_login(receiver, "L-d1", "dora", "IDP-D1");
+  track_login(receiver, "L-e1", "eve", "IDP-E1");
+  usleep(600000);
+  if (!iya_wsfed_receiver_is_tracked(receiver, "L-d1")) die("a clamped lifetime did not track");
+  char *dora = aprintf("{\"format\":\"iss_sub\",\"iss\":\"%s\",\"sub\":\"urn:uuid:dora\"}", stub->base);
+  const char *change = "\"credential_type\":\"password\",\"change_type\":\"update\"";
+  free(stub_put(stub, ev("credential_change"), dora, change, NULL, NULL, NULL));
+  must_poll(receiver);
+  if (ended.n != 0 || !iya_wsfed_receiver_is_tracked(receiver, "L-d1")) die("credential-change ended a session by default");
+  iya_wsfed_receiver_end_on(receiver, ev("credential_change"), 1);
+  free(stub_put(stub, ev("credential_change"), dora, change, NULL, NULL, NULL));
+  must_poll(receiver);
+  if (ended.n != 1 || ended.counts[0] != 1 || strcmp(ended.ids[0][0], "L-d1") != 0) dief("end_on: ended %d", ended.n);
+  if (iya_wsfed_receiver_is_tracked(receiver, "L-d1")) die("the ended session is still tracked");
+  if (!iya_wsfed_receiver_is_tracked(receiver, "L-e1")) die("another person's session went");
+  iya_wsfed_receiver_end_on(receiver, ev("credential_change"), 0);
+  track_login(receiver, "L-d2", "dora", "IDP-D2");
+  free(stub_put(stub, ev("credential_change"), dora, change, NULL, NULL, NULL));
+  must_poll(receiver);
+  if (ended.n != 1 || !iya_wsfed_receiver_is_tracked(receiver, "L-d2")) die("end_on 0 did not opt the event out");
+  iya_wsfed_receiver_free(receiver);
+  free(dora);
+  pthread_mutex_destroy(&ended.mu);
+  stub_close(stub, server);
+}
+
+/* An account-wide event whose subject is complex {user, session} ends every
+   session of the user, and one naming only a session ends every session of
+   that session's person; session-revoked alone narrows to the session. */
+void TestAccountEventEndsEverySession(void) {
+  const char *events[] = {"account_disabled", "credential_compromise", "session_revoked"};
+  for (int e = 0; e < 3; e++) {
+    for (int only_session = 0; only_session < 2; only_session++) {
+      if (e == 2 && only_session) continue;
+      iya_http_server *server = NULL;
+      Stub *stub = stub_open(&server);
+      EndState ended;
+      memset(&ended, 0, sizeof ended);
+      pthread_mutex_init(&ended.mu, NULL);
+      iya_wsfed_receiver *receiver = must_receiver(stub->base, remember_end, &ended, NULL, NULL);
+      must_start(receiver);
+      iya_wsfed_receiver_stop(receiver);
+      track_login(receiver, "L-f1", "fay", "IDP-F1");
+      track_login(receiver, "L-f2", "fay", "IDP-F2");
+      track_login(receiver, "L-g1", "gus", "IDP-G1");
+      char *subject = only_session
+                          ? strdup("{\"format\":\"complex\",\"session\":{\"format\":\"opaque\",\"id\":\"IDP-F1\"}}")
+                          : aprintf("{\"format\":\"complex\",\"user\":{\"format\":\"iss_sub\",\"iss\":\"%s\",\"sub\":\"urn:uuid:fay\"},"
+                                    "\"session\":{\"format\":\"opaque\",\"id\":\"IDP-F1\"}}",
+                                    stub->base);
+      const char *fields = e == 1 ? "\"credential_type\":\"password\"" : NULL;
+      free(stub_put(stub, ev(events[e]), subject, fields, NULL, NULL, NULL));
+      must_poll(receiver);
+      int want = e == 2 ? 1 : 2;
+      if (ended.n != 1 || ended.counts[0] != want) dief("%s/%d: ended %d of %d", events[e], only_session, ended.n ? ended.counts[0] : 0, want);
+      int f1 = iya_wsfed_receiver_is_tracked(receiver, "L-f1");
+      int f2 = iya_wsfed_receiver_is_tracked(receiver, "L-f2");
+      if (f1 || (e == 2 ? !f2 : f2)) dief("%s/%d: wrong sessions ended", events[e], only_session);
+      if (!iya_wsfed_receiver_is_tracked(receiver, "L-g1")) dief("%s/%d: another person's session went", events[e], only_session);
+      iya_wsfed_receiver_free(receiver);
+      free(subject);
+      pthread_mutex_destroy(&ended.mu);
+      stub_close(stub, server);
+    }
+  }
+}
+
+// A SET that arrives late ends only the sessions begun at or before its iat
+// plus 60 s: a sign-in made after it stays.
+void TestLateSetKeepsLaterSignIn(void) {
+  iya_http_server *server = NULL;
+  Stub *stub = stub_open(&server);
+  EndState ended;
+  memset(&ended, 0, sizeof ended);
+  pthread_mutex_init(&ended.mu, NULL);
+  iya_wsfed_receiver *receiver = must_receiver(stub->base, remember_end, &ended, NULL, NULL);
+  must_start(receiver);
+  iya_wsfed_receiver_stop(receiver);
+  track_login(receiver, "L-h1", "hal", "IDP-H1");
+  char *subject = aprintf("{\"format\":\"iss_sub\",\"iss\":\"%s\",\"sub\":\"urn:uuid:hal\"}", stub->base);
+  g_iat_offset = -120;
+  char *late = stub_put(stub, ev("account_disabled"), subject, NULL, NULL, NULL, NULL);
+  g_iat_offset = 0;
+  must_poll(receiver);
+  must_poll(receiver);  // the acknowledgement goes with the next poll
+  if (!stub_has(stub, 0, late)) die("the late SET was not acknowledged");
+  if (!iya_wsfed_receiver_is_tracked(receiver, "L-h1")) die("a late SET ended a sign-in made after it");
+  if (ended.n != 0) die("on_end was called for a late SET");
+  char *now = stub_put(stub, ev("account_disabled"), subject, NULL, NULL, NULL, NULL);
+  must_poll(receiver);
+  must_poll(receiver);
+  if (!stub_has(stub, 0, now)) die("the SET was not acknowledged");
+  if (iya_wsfed_receiver_is_tracked(receiver, "L-h1")) die("a SET issued after the sign-in did not end it");
+  free(late);
+  free(now);
+  free(subject);
+  iya_wsfed_receiver_free(receiver);
+  pthread_mutex_destroy(&ended.mu);
+  stub_close(stub, server);
+}
+
 void TestForgedSetsAreReported(void) {
   iya_http_server *server = NULL;
   Stub *stub = stub_open(&server);
@@ -669,6 +789,8 @@ void TestHandlerAndOnEndErrorsAreStillAcknowledged(void) {
   for (int i = 0; i < 3; i++) must_poll(receiver);
   if (!stub_has(stub, 0, j1) || !stub_has(stub, 0, j2)) die("acks");
   if (stub_has(stub, 1, j1) || stub_has(stub, 1, j2)) die("errs");
+  /* The receiver's own rows go first, whatever the callback does. */
+  if (iya_wsfed_receiver_is_tracked(receiver, "L-d1")) die("a throwing onEndSessions kept the tracked row");
   int saw1 = 0, saw2 = 0;
   for (int i = 0; i < seen.n; i++) {
     if (strcmp(seen.jti[i], j1) == 0) saw1 = 1;

@@ -1,12 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
+#include "crypto_table.hpp"
 #include "detail.hpp"
+#include "xmlsec_std.hpp"
 
 #include <openssl/evp.h>
 
 namespace iya::wsfed {
 namespace {
+
+const char *const kSha256Digest = "http://www.w3.org/2001/04/xmlenc#sha256";
 
 bool is_transform(const std::string &alg) {
   return alg == ENVELOPED || alg == EXC_C14N || alg == EXC_C14N_COMMENTS || alg == C14N10 || alg == C14N10_COMMENTS;
@@ -44,36 +48,6 @@ std::vector<unsigned char> b64_el(xmlNodePtr el) {
   }
 }
 
-// The reference's octets: the enveloped-signature transform, then the listed
-// canonicalization. With none listed, XMLDSig section 4.4.3.2 serializes the
-// node-set with inclusive Canonical XML 1.0 (iya-sts's ECDSA signatures list only
-// enveloped-signature).
-std::string reference_c14n(xmlNodePtr element, const std::vector<xmlNodePtr> &transforms) {
-  std::string algorithm = C14N10;
-  std::string prefixes;
-  bool enveloped = false;
-  for (xmlNodePtr transform : transforms) {
-    std::string alg = attr_or(transform, "Algorithm");
-    if (alg == ENVELOPED) {
-      enveloped = true;
-      continue;
-    }
-    if (is_c14n(alg)) {
-      algorithm = alg;
-      prefixes = prefixes_of(transform);
-    }
-  }
-  return canonicalize(element, algorithm, prefixes, enveloped || true);
-}
-
-bool bytes_equal(const std::vector<unsigned char> &a, const std::vector<unsigned char> &b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); i++) {
-    if (a[i] != b[i]) return false;
-  }
-  return true;
-}
-
 std::string dump_doc(xmlDocPtr doc) {
   xmlChar *out = nullptr;
   int len = 0;
@@ -103,14 +77,6 @@ void insert_after(xmlNodePtr parent, xmlNodePtr after, xmlNodePtr child) {
 }
 
 }  // namespace
-
-std::vector<unsigned char> hash_data_md(const EVP_MD *md, const std::string &data) {
-  std::vector<unsigned char> out(EVP_MD_size(md));
-  unsigned int len = 0;
-  EVP_Digest(data.data(), data.size(), out.data(), &len, md, nullptr);
-  out.resize(len);
-  return out;
-}
 
 std::string verify_signed(xmlNodePtr el, const std::vector<std::shared_ptr<Cert>> &certs, const std::string &what) {
   xmlNodePtr sig = one_child(el, NS_DS, "Signature");
@@ -159,27 +125,25 @@ std::string verify_signed(xmlNodePtr el, const std::vector<std::shared_ptr<Cert>
   if (certs.empty()) {
     fail("signature", "no signing certificate is known for the identity provider, so " + what + " cannot be verified");
   }
-  std::string ref_c14n = reference_c14n(el, transform_els);
-  auto got = hash_data_md(dmd, ref_c14n);
-  xmlNodePtr digest_value = one_child(ref, NS_DS, "DigestValue");
-  std::vector<unsigned char> want;
-  bool dec_ok = true;
-  try {
-    want = b64_el(digest_value);
-  } catch (const failure &) {
-    dec_ok = false;
-  }
-  if (!dec_ok || !bytes_equal(got, want)) {
-    fail("signature", what + "'s signature does not verify against the identity provider's certificate: the signature does not verify");
-  }
-  xmlNodePtr c14n_method = one_child(signed_info, NS_DS, "CanonicalizationMethod");
-  std::string info = canonicalize(signed_info, c14n_alg, prefixes_of(c14n_method), false);
+  const std::string not_verified = what + "'s signature does not verify against the identity provider's certificate: ";
+  if (!crypto::is_standard(crypto::Family::XmlVerify, sig_alg)) fail("signature", what + "'s signature cannot be verified: no provider for " + sig_alg);
+  // xmlsec1, held to what was checked above: this one Reference, these
+  // transforms and methods, same-document only, and the metadata key. What is
+  // returned is the octets it digested for that Reference: what was verified.
+  xmlsec_std::SignatureProfile profile;
+  profile.id = element_id;
+  profile.canonicalization = c14n_alg;
+  profile.signature_method = sig_alg;
+  profile.digest_method = digest_alg;
+  for (xmlNodePtr transform : transform_els) profile.transforms.push_back(attr_or(transform, "Algorithm"));
   xmlNodePtr sig_value = one_child(sig, NS_DS, "SignatureValue");
+  if (!sig_value) fail("signature", not_verified + "the signature does not verify");
+  std::string sig_text = text_content(sig_value);
   std::vector<unsigned char> sig_bytes;
   try {
     sig_bytes = b64_el(sig_value);
   } catch (const failure &ex) {
-    fail("signature", what + "'s signature does not verify against the identity provider's certificate: " + ex.what());
+    fail("signature", not_verified + ex.what());
   }
   std::string reason = "the signature does not verify";
   for (const auto &cert : certs) {
@@ -188,21 +152,32 @@ std::string verify_signed(xmlNodePtr el, const std::vector<std::shared_ptr<Cert>
       reason = "the certificate has no public key this library reads";
       continue;
     }
+    std::string verified;
     bool ok = false;
-    try {
-      ok = sigalg::verify_xml(pub, sig_alg, info, sig_bytes.data(), sig_bytes.size());
-    } catch (const sigalg::Unavailable &unavailable) {
-      EVP_PKEY_free(pub);
-      fail("signature", what + "'s signature cannot be verified: " + unavailable.what());
+    if (sigalg::xml_key_fits(pub, sig_alg)) {
+      // An ECDSA SignatureValue is raw r || s (XML Signature 1.1); a DER one is
+      // read too, as before, by handing xmlsec1 its raw form. The value is
+      // outside SignedInfo, so this changes nothing that is signed.
+      std::vector<unsigned char> raw;
+      bool der = sigalg::ecdsa_der_as_raw(pub, sig_bytes.data(), sig_bytes.size(), raw);
+      if (der) xmlNodeSetContent(sig_value, BAD_CAST b64_encode(raw.data(), raw.size()).c_str());
+      try {
+        ok = xmlsec_std::verify(el, sig, pub, profile, &verified);
+      } catch (const std::runtime_error &e) {
+        EVP_PKEY_free(pub);
+        if (der) xmlNodeSetContent(sig_value, BAD_CAST sig_text.c_str());
+        fail("signature", what + "'s signature cannot be verified: " + e.what());
+      }
+      if (der) xmlNodeSetContent(sig_value, BAD_CAST sig_text.c_str());
     }
     EVP_PKEY_free(pub);
     if (!ok) {
       reason = "the signature does not verify";
       continue;
     }
-    return ref_c14n;
+    return verified;
   }
-  fail("signature", what + "'s signature does not verify against the identity provider's certificate: " + reason);
+  fail("signature", not_verified + reason);
 }
 
 std::string sign_enveloped(const std::string &xml, const std::string &element_id, const std::string &key_pem,
@@ -210,9 +185,12 @@ std::string sign_enveloped(const std::string &xml, const std::string &element_id
   Xml doc = parse_xml(xml, "the signed element");
   xmlNodePtr target = find_id(doc.root(), element_id);
   if (!target) fail("signature", "no element ID " + element_id);
-  std::string ref_c14n = canonicalize(target, EXC_C14N, "", false);
-  auto sum = sha256_bytes(ref_c14n);
-  std::string digest = b64_encode(sum.data(), sum.size());
+  auto key = load_private_key(key_pem);
+  // rsa-sha256 is the one method written below: an RSA key of 2048 bits or more.
+  if (!EVP_PKEY_is_a(key->key, "RSA")) fail("config", "the private key is not RSA; SignEnveloped signs rsa-sha256 only");
+  if (EVP_PKEY_get_bits(key->key) < 2048) fail("config", "the RSA key is " + std::to_string(EVP_PKEY_get_bits(key->key)) + " bits; 2048 or more is required");
+  // The template xmlsec1 fills in: DigestValue and SignatureValue empty, then
+  // KeyInfo after SignatureValue, where XML Signature puts it.
   std::string sig_xml =
       "<ds:Signature xmlns:ds=\"" + std::string(NS_DS) + "\"><ds:SignedInfo>"
       "<ds:CanonicalizationMethod Algorithm=\"" +
@@ -225,26 +203,29 @@ std::string sign_enveloped(const std::string &xml, const std::string &element_id
       std::string(ENVELOPED) + "\"/>"
       "<ds:Transform Algorithm=\"" +
       std::string(EXC_C14N) + "\"/>"
-      "</ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/>"
-      "<ds:DigestValue>" +
-      digest + "</ds:DigestValue></ds:Reference></ds:SignedInfo>"
-      "<ds:KeyInfo><ds:X509Data><ds:X509Certificate>" +
-      pem_body(cert_pem) + "</ds:X509Certificate></ds:X509Data></ds:KeyInfo><ds:SignatureValue></ds:SignatureValue></ds:Signature>";
+      "</ds:Transforms><ds:DigestMethod Algorithm=\"" + std::string(kSha256Digest) + "\"/>"
+      "<ds:DigestValue></ds:DigestValue></ds:Reference></ds:SignedInfo>"
+      "<ds:SignatureValue></ds:SignatureValue></ds:Signature>";
   Xml sig_doc = parse_xml(sig_xml, "the signature");
   xmlNodePtr sig = xmlDocCopyNode(sig_doc.root(), doc.doc, 1);
   xmlNodePtr issuer = one_child(target, NS_SAML, "Issuer");
   insert_after(target, issuer, sig);
-  xmlNodePtr signed_info = one_child(sig, NS_DS, "SignedInfo");
-  if (!signed_info) fail("signature", "SignedInfo was not built");
-  std::string info = canonicalize(signed_info, EXC_C14N, "", false);
-  auto hashed = sha256_bytes(info);
-  auto key = load_private_key(key_pem);
-  // rsa-sha256 is the one method written above: an RSA key of 2048 bits or more.
-  if (!EVP_PKEY_is_a(key->key, "RSA")) fail("config", "the private key is not RSA; SignEnveloped signs rsa-sha256 only");
-  if (EVP_PKEY_get_bits(key->key) < 2048) fail("config", "the RSA key is " + std::to_string(EVP_PKEY_get_bits(key->key)) + " bits; 2048 or more is required");
-  auto raw = rsa_sign_pkcs1(key->key, EVP_sha256(), hashed.data(), hashed.size());
-  xmlNodePtr value = one_child(sig, NS_DS, "SignatureValue");
-  xmlNodeSetContent(value, BAD_CAST b64_encode(raw.data(), raw.size()).c_str());
+  if (!crypto::is_standard(crypto::Family::XmlSign, kRsaSha256)) fail("signature", "no provider signs " + std::string(kRsaSha256));
+  xmlsec_std::SignatureProfile profile;
+  profile.id = element_id;
+  profile.canonicalization = EXC_C14N;
+  profile.signature_method = kRsaSha256;
+  profile.digest_method = kSha256Digest;
+  profile.transforms = {ENVELOPED, EXC_C14N};
+  try {
+    xmlsec_std::sign(target, sig, key->key, profile);
+  } catch (const std::runtime_error &e) {
+    fail("signature", std::string("the element could not be signed: ") + e.what());
+  }
+  std::string key_info = "<ds:KeyInfo xmlns:ds=\"" + std::string(NS_DS) + "\"><ds:X509Data><ds:X509Certificate>" + pem_body(cert_pem) +
+                         "</ds:X509Certificate></ds:X509Data></ds:KeyInfo>";
+  Xml key_info_doc = parse_xml(key_info, "the signature's KeyInfo");
+  xmlAddChild(sig, xmlDocCopyNode(key_info_doc.root(), doc.doc, 1));
   return dump_doc(doc.doc);
 }
 

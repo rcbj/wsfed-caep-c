@@ -3,6 +3,8 @@
 
 #include "crypto.hpp"
 
+#include "jose_std.hpp"
+
 #include "b64.hpp"
 
 #include <openssl/bn.h>
@@ -72,6 +74,7 @@ std::string client_identity_problem(const std::string &cert_pem, const std::stri
 }
 
 std::shared_ptr<PKey> load_private_key(const std::string &pem) {
+  jose_std::init();
   if (pem.find("-----BEGIN ") == std::string::npos) {
     fail("config", "the private key or certificate cannot be read: not a PEM");
   }
@@ -89,6 +92,7 @@ std::shared_ptr<PKey> load_private_key(const std::string &pem) {
 }
 
 std::shared_ptr<Cert> load_certificate(const std::string &pem) {
+  jose_std::init();
   if (pem.find("-----BEGIN ") == std::string::npos) {
     fail("config", "the private key or certificate cannot be read: not a PEM");
   }
@@ -314,28 +318,6 @@ std::vector<unsigned char> digest_bytes(const std::string &name, const std::stri
   if (name == "sha384") return sha384_bytes(data);
   if (name == "sha512") return sha512_bytes(data);
   fail("signature", "unsupported digest");
-}
-
-std::vector<unsigned char> rsa_sign_pkcs1(EVP_PKEY *key, const EVP_MD *md, const unsigned char *digest, size_t len) {
-  EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(key, nullptr);
-  if (!ctx || EVP_PKEY_sign_init(ctx) <= 0 || EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_PADDING) <= 0 ||
-      EVP_PKEY_CTX_set_signature_md(ctx, md) <= 0) {
-    if (ctx) EVP_PKEY_CTX_free(ctx);
-    fail("signature", "the signature could not be produced");
-  }
-  size_t siglen = 0;
-  if (EVP_PKEY_sign(ctx, nullptr, &siglen, digest, len) <= 0) {
-    EVP_PKEY_CTX_free(ctx);
-    fail("signature", "the signature could not be produced");
-  }
-  std::vector<unsigned char> sig(siglen);
-  if (EVP_PKEY_sign(ctx, sig.data(), &siglen, digest, len) <= 0) {
-    EVP_PKEY_CTX_free(ctx);
-    fail("signature", "the signature could not be produced");
-  }
-  sig.resize(siglen);
-  EVP_PKEY_CTX_free(ctx);
-  return sig;
 }
 
 bool rsa_verify_pkcs1(EVP_PKEY *key, const EVP_MD *md, const unsigned char *digest, size_t dlen,

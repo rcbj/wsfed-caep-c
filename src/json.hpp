@@ -67,16 +67,24 @@ inline void append_utf8(std::string &out, unsigned code) {
   }
 }
 
+// The parser's refusal of text nested more than 64 levels. Its code is
+// "config", like every other parse failure, so the codes callers see do not
+// change; its type is what a caller that names this failure looks for.
+class json_depth_failure : public failure {
+ public:
+  json_depth_failure() : failure("config", "JSON nesting is limited to 64 levels") {}
+};
+
 class JsonParser {
  public:
-  explicit JsonParser(std::string in) : s_(std::move(in)) {}
+  explicit JsonParser(std::string in, bool unique_names = false) : s_(std::move(in)), unique_names_(unique_names) {}
 
   Json parse() {
     skip();
-    if (i_ >= s_.size()) fail("config", "the configuration must be an object");
+    if (i_ >= s_.size()) fail("config", "there is no JSON value");
     Json v = value();
     skip();
-    if (i_ != s_.size()) fail("config", "the configuration must be an object");
+    if (i_ != s_.size()) fail("config", "trailing data after the JSON value");
     return v;
   }
 
@@ -96,9 +104,18 @@ class JsonParser {
  private:
   std::string s_;
   size_t i_ = 0;
+  int depth_ = 0;
+  // A JOSE header or claim set (parse_jose_json) refuses a member named
+  // twice. Configuration keeps its existing reading, the later member wins.
+  bool unique_names_ = false;
 
+  // JSON nesting is limited to 64 levels: deeper text is refused rather
+  // than recursed into.
+  static constexpr int kMaxDepth = 64;
+
+  // RFC 8259 section 2's four whitespace characters, and no others.
   void skip() {
-    while (i_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[i_]))) i_++;
+    while (i_ < s_.size() && (s_[i_] == ' ' || s_[i_] == '\t' || s_[i_] == '\n' || s_[i_] == '\r')) i_++;
   }
   char peek() {
     skip();
@@ -106,14 +123,18 @@ class JsonParser {
     return s_[i_];
   }
   char getc() {
-    if (i_ >= s_.size()) fail("config", "the configuration must be an object");
+    if (i_ >= s_.size()) fail("config", "unexpected end of the JSON text");
     return s_[i_++];
   }
 
   Json value() {
     char c = peek();
-    if (c == '{') return object();
-    if (c == '[') return array();
+    if (c == '{' || c == '[') {
+      if (++depth_ > kMaxDepth) throw json_depth_failure();
+      Json nested = c == '{' ? object() : array();
+      depth_--;
+      return nested;
+    }
     if (c == '"') {
       Json j;
       j.type = Json::String;
@@ -123,7 +144,7 @@ class JsonParser {
     if (c == 't' || c == 'f') return boolean();
     if (c == 'n') return null();
     if (c == '-' || (c >= '0' && c <= '9')) return number();
-    fail("config", "the configuration must be an object");
+    fail("config", "unexpected character in the JSON text");
   }
 
   Json object() {
@@ -136,15 +157,24 @@ class JsonParser {
       return j;
     }
     while (true) {
-      if (peek() != '"') fail("config", "the configuration must be an object");
+      if (peek() != '"') fail("config", "a JSON member name must be a string");
       std::string key = string();
       skip();
-      if (getc() != ':') fail("config", "the configuration must be an object");
-      j.obj.emplace_back(key, value());
+      if (getc() != ':') fail("config", "a JSON member name must be followed by a colon");
+      Json member = value();
+      // In a JOSE header or claim set a member named twice is refused (RFC
+      // 7515 section 5.2, RFC 7519 section 4), so no reader of the same text
+      // can see a different value.
+      if (unique_names_) {
+        for (const auto &field : j.obj) {
+          if (field.first == key) fail("config", "a JSON member is named twice");
+        }
+      }
+      j.obj.emplace_back(std::move(key), std::move(member));
       skip();
       char c = getc();
       if (c == '}') break;
-      if (c != ',') fail("config", "the configuration must be an object");
+      if (c != ',') fail("config", "JSON members must be separated by commas");
     }
     return j;
   }
@@ -163,19 +193,19 @@ class JsonParser {
       skip();
       char c = getc();
       if (c == ']') break;
-      if (c != ',') fail("config", "the configuration must be an object");
+      if (c != ',') fail("config", "JSON array items must be separated by commas");
     }
     return j;
   }
 
   std::string string() {
-    if (getc() != '"') fail("config", "the configuration must be an object");
+    if (getc() != '"') fail("config", "a JSON string must start with a quotation mark");
     std::string out;
     while (i_ < s_.size()) {
       char c = getc();
       if (c == '"') return out;
       if (c == '\\') {
-        if (i_ >= s_.size()) fail("config", "the configuration must be an object");
+        if (i_ >= s_.size()) fail("config", "a JSON string ends inside an escape");
         char e = getc();
         switch (e) {
           case '"':
@@ -200,40 +230,43 @@ class JsonParser {
             break;
           case 'u': {
             unsigned code = hex4();
+            // A surrogate pair is one code point; a surrogate on its own is
+            // not a character and is refused.
             if (code >= 0xD800 && code <= 0xDBFF) {
-              if (i_ + 1 < s_.size() && s_[i_] == '\\' && s_[i_ + 1] == 'u') {
-                i_ += 2;
-                unsigned low = hex4();
-                if (low >= 0xDC00 && low <= 0xDFFF) {
-                  code = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
-                }
-              }
+              if (i_ + 1 >= s_.size() || s_[i_] != '\\' || s_[i_ + 1] != 'u')
+                fail("config", "an unpaired surrogate in a JSON string");
+              i_ += 2;
+              unsigned low = hex4();
+              if (low < 0xDC00 || low > 0xDFFF) fail("config", "an unpaired surrogate in a JSON string");
+              code = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+            } else if (code >= 0xDC00 && code <= 0xDFFF) {
+              fail("config", "an unpaired surrogate in a JSON string");
             }
             append_utf8(out, code);
             break;
           }
           default:
-            fail("config", "the configuration must be an object");
+            fail("config", "an unknown escape in a JSON string");
         }
       } else if (static_cast<unsigned char>(c) < 0x20) {
-        fail("config", "the configuration must be an object");
+        fail("config", "a control character in a JSON string");
       } else {
         out.push_back(c);
       }
     }
-    fail("config", "the configuration must be an object");
+    fail("config", "an unterminated JSON string");
   }
 
   unsigned hex4() {
     unsigned v = 0;
     for (int n = 0; n < 4; n++) {
-      if (i_ >= s_.size()) fail("config", "the configuration must be an object");
+      if (i_ >= s_.size()) fail("config", "a JSON \\u escape needs four hexadecimal digits");
       char c = getc();
       v <<= 4;
       if (c >= '0' && c <= '9') v |= static_cast<unsigned>(c - '0');
       else if (c >= 'a' && c <= 'f') v |= static_cast<unsigned>(c - 'a' + 10);
       else if (c >= 'A' && c <= 'F') v |= static_cast<unsigned>(c - 'A' + 10);
-      else fail("config", "the configuration must be an object");
+      else fail("config", "a JSON \\u escape needs four hexadecimal digits");
     }
     return v;
   }
@@ -251,11 +284,11 @@ class JsonParser {
       j.b = false;
       return j;
     }
-    fail("config", "the configuration must be an object");
+    fail("config", "a JSON literal that is not true or false");
   }
 
   Json null() {
-    if (s_.compare(i_, 4, "null") != 0) fail("config", "the configuration must be an object");
+    if (s_.compare(i_, 4, "null") != 0) fail("config", "a JSON literal that is not null");
     i_ += 4;
     Json j;
     j.type = Json::Null;
@@ -266,7 +299,7 @@ class JsonParser {
     size_t start = i_;
     if (peek() == '-') i_++;
     if (i_ >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[i_]))) {
-      fail("config", "the configuration must be an object");
+      fail("config", "a JSON number without digits");
     }
     if (s_[i_] == '0') {
       i_++;
@@ -276,7 +309,7 @@ class JsonParser {
     if (i_ < s_.size() && s_[i_] == '.') {
       i_++;
       if (i_ >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[i_]))) {
-        fail("config", "the configuration must be an object");
+        fail("config", "a JSON fraction without digits");
       }
       while (i_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[i_]))) i_++;
     }
@@ -284,7 +317,7 @@ class JsonParser {
       i_++;
       if (i_ < s_.size() && (s_[i_] == '+' || s_[i_] == '-')) i_++;
       if (i_ >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[i_]))) {
-        fail("config", "the configuration must be an object");
+        fail("config", "a JSON exponent without digits");
       }
       while (i_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[i_]))) i_++;
     }
@@ -297,6 +330,12 @@ class JsonParser {
 
 inline Json parse_json(const std::string &text) {
   JsonParser p(text);
+  return p.parse();
+}
+
+// parse_json for a JOSE header or claim set: a member named twice is refused.
+inline Json parse_jose_json(const std::string &text) {
+  JsonParser p(text, true);
   return p.parse();
 }
 
