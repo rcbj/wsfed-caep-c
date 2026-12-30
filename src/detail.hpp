@@ -137,6 +137,5 @@ std::string verify_signed(xmlNodePtr el, const std::vector<std::shared_ptr<Cert>
 // Decrypts an EncryptedAssertion / EncryptedData / EncryptedID / EncryptedAttribute with
 // the relying party key (RSA, EC or ML-KEM); AES-CBC only with allow_cbc.
 std::string decrypt_element(xmlNodePtr encrypted, EVP_PKEY *key, bool allow_cbc);
-std::vector<unsigned char> hash_data_md(const EVP_MD *md, const std::string &data);
 
 }  // namespace iya::wsfed

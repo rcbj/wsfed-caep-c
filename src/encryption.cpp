@@ -6,19 +6,22 @@
 // Every cryptographic failure is one error (xmlenc::kDecryptFailed); a refusal of what
 // the message asks for (an algorithm, a key type) names it.
 
+#include "crypto_table.hpp"
 #include "detail.hpp"
 #include "xmlenc.hpp"
+#include "xmlsec_std.hpp"
+
+#include <openssl/rand.h>
 
 namespace iya::wsfed {
 namespace {
 
 [[noreturn]] void decrypt_failed() { fail("decryption", xmlenc::kDecryptFailed); }
 
-const EVP_MD *md_named(const std::string &name) {
-  if (name == "sha1") return EVP_sha1();
-  if (name == "sha384") return EVP_sha384();
-  if (name == "sha512") return EVP_sha512();
-  return EVP_sha256();
+std::string random_key(size_t len) {
+  std::string out(len, '\0');
+  if (RAND_bytes(reinterpret_cast<unsigned char *>(&out[0]), static_cast<int>(len)) != 1) decrypt_failed();
+  return out;
 }
 
 std::string oaep_digest_name(const std::string &alg, bool &ok) {
@@ -64,6 +67,7 @@ std::string cipher_value_of(xmlNodePtr parent) {
 }
 
 std::string rsa_transport(xmlNodePtr encrypted_key, xmlNodePtr method, const std::string &alg, EVP_PKEY *key, size_t key_len) {
+  // The OAEP parameters this library accepts; xmlsec1 reads the same elements.
   std::string digest = "sha1";
   if (xmlNodePtr digest_method = one_child(method, NS_DS, "DigestMethod")) {
     std::string digest_alg = attr_or(digest_method, "Algorithm");
@@ -85,7 +89,13 @@ std::string rsa_transport(xmlNodePtr encrypted_key, xmlNodePtr method, const std
     }
   }
   if (xmlenc::key_kind(key) != "RSA") fail("decryption", "the content key is wrapped with RSA-OAEP, and this relying party's key is not RSA");
-  return xmlenc::rsa_oaep_unwrap(key, cipher_value_of(encrypted_key), md_named(digest), md_named(mgf), key_len);
+  cipher_value_of(encrypted_key);
+  if (!crypto::is_standard(crypto::Family::XmlKeyTransport, alg)) decrypt_failed();
+  // Any failure goes on with a random content key, so it fails at the content
+  // cipher like every other failure, and a padding error is never its own.
+  std::string cek;
+  if (!xmlsec_std::decrypt_key(encrypted_key, key, alg, cek) || cek.size() != key_len) cek = random_key(key_len);
+  return cek;
 }
 
 std::string mlkem_transport(xmlNodePtr encrypted_key, xmlNodePtr method, const std::string &alg, EVP_PKEY *key, const std::string &cipher_uri,
@@ -126,14 +136,16 @@ std::string ecdh_transport(xmlNodePtr encrypted_key, const std::string &alg, EVP
   std::string oid = attr_or(curve, "URI");
   if (oid.rfind("urn:oid:", 0) == 0) oid = oid.substr(8);
   try {
-    std::string kek = xmlenc::ecdh_es_kek(key, oid, b64_text(point), attr_or(params, "AlgorithmID"), attr_or(params, "PartyUInfo"),
-                                          attr_or(params, "PartyVInfo"), attr_or(digest, "Algorithm"), 32);
-    std::string cek = xmlenc::aes_kw_unwrap(kek, cipher_value_of(encrypted_key));
-    if (cek.size() != key_len) decrypt_failed();
-    return cek;
+    xmlenc::check_ecdh_es(key, oid, b64_text(point), attr_or(params, "AlgorithmID"), attr_or(params, "PartyUInfo"),
+                          attr_or(params, "PartyVInfo"), attr_or(digest, "Algorithm"));
   } catch (const xmlenc::Error &e) {
     fail("decryption", e.what());
   }
+  cipher_value_of(encrypted_key);
+  if (!crypto::is_standard(crypto::Family::XmlKeyTransport, alg)) decrypt_failed();
+  std::string cek;
+  if (!xmlsec_std::decrypt_key(encrypted_key, key, alg, cek) || cek.size() != key_len) decrypt_failed();
+  return cek;
 }
 
 std::string content_key(xmlNodePtr encrypted_key, EVP_PKEY *key, const std::string &cipher_uri, size_t key_len) {
@@ -165,13 +177,9 @@ std::string decrypt_element(xmlNodePtr encrypted, EVP_PKEY *key, bool allow_cbc)
   if (keys.empty()) fail("decryption", "<" + tag + "> carries no EncryptedKey");
   if (!key) fail("decryption", "the token is encrypted, and this relying party has no privateKey to decrypt it");
   std::string cek = content_key(keys[0], key, alg, cipher->key_len);
-  std::string blob = cipher_value_of(data);
+  cipher_value_of(data);
   std::string plain;
-  try {
-    plain = xmlenc::decrypt_content(*cipher, cek, blob);
-  } catch (const xmlenc::Error &) {
-    decrypt_failed();
-  }
+  if (!crypto::is_standard(crypto::Family::XmlContent, alg) || !xmlsec_std::decrypt_content(data, cek, alg, plain)) decrypt_failed();
   // AES-CBC has no tag: a wrong key passes the padding check one time in sixteen. The
   // result must be an element, refused with the same error when it is not.
   try {

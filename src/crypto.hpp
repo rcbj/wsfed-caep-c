@@ -59,7 +59,6 @@ std::vector<unsigned char> sha384_bytes(const std::string &data);
 std::vector<unsigned char> sha512_bytes(const std::string &data);
 std::vector<unsigned char> digest_bytes(const std::string &name, const std::string &data);
 
-std::vector<unsigned char> rsa_sign_pkcs1(EVP_PKEY *key, const EVP_MD *md, const unsigned char *digest, size_t len);
 bool rsa_verify_pkcs1(EVP_PKEY *key, const EVP_MD *md, const unsigned char *digest, size_t dlen,
                       const unsigned char *sig, size_t slen);
 bool rsa_verify_pss(EVP_PKEY *key, const EVP_MD *md, const unsigned char *digest, size_t dlen,
