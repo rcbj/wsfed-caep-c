@@ -392,8 +392,8 @@ JwsVerified VerifyCompactJws(const std::string &token, const std::string &keys_j
   Json header;
   Json payload;
   try {
-    header = parse_json(header_raw);
-    payload = parse_json(payload_raw);
+    header = parse_jose_json(header_raw);
+    payload = parse_jose_json(payload_raw);
   } catch (const failure &) {
     fail("signature", "the SET's header or payload is not JSON");
   }

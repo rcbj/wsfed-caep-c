@@ -69,7 +69,7 @@ inline void append_utf8(std::string &out, unsigned code) {
 
 class JsonParser {
  public:
-  explicit JsonParser(std::string in) : s_(std::move(in)) {}
+  explicit JsonParser(std::string in, bool unique_names = false) : s_(std::move(in)), unique_names_(unique_names) {}
 
   Json parse() {
     skip();
@@ -97,6 +97,9 @@ class JsonParser {
   std::string s_;
   size_t i_ = 0;
   int depth_ = 0;
+  // A JOSE header or claim set (parse_jose_json) refuses a member named
+  // twice. Configuration keeps its existing reading, the later member wins.
+  bool unique_names_ = false;
 
   // JSON nesting is limited to 64 levels: deeper text is refused rather
   // than recursed into.
@@ -151,10 +154,13 @@ class JsonParser {
       skip();
       if (getc() != ':') fail("config", "the configuration must be an object");
       Json member = value();
-      // A member named twice is refused (RFC 7515 section 5.2, RFC 7519
-      // section 4): no reader of the same text may see a different value.
-      for (const auto &field : j.obj) {
-        if (field.first == key) fail("config", "the configuration must be an object");
+      // In a JOSE header or claim set a member named twice is refused (RFC
+      // 7515 section 5.2, RFC 7519 section 4), so no reader of the same text
+      // can see a different value.
+      if (unique_names_) {
+        for (const auto &field : j.obj) {
+          if (field.first == key) fail("config", "the configuration must be an object");
+        }
       }
       j.obj.emplace_back(std::move(key), std::move(member));
       skip();
@@ -316,6 +322,12 @@ class JsonParser {
 
 inline Json parse_json(const std::string &text) {
   JsonParser p(text);
+  return p.parse();
+}
+
+// parse_json for a JOSE header or claim set: a member named twice is refused.
+inline Json parse_jose_json(const std::string &text) {
+  JsonParser p(text, true);
   return p.parse();
 }
 
