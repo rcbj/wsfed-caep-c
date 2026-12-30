@@ -688,10 +688,12 @@ void TestLateSetKeepsLaterSignIn(void) {
   char *late = stub_put(stub, ev("account_disabled"), subject, NULL, NULL, NULL, NULL);
   g_iat_offset = 0;
   must_poll(receiver);
+  must_poll(receiver);  // the acknowledgement goes with the next poll
   if (!stub_has(stub, 0, late)) die("the late SET was not acknowledged");
   if (!iya_wsfed_receiver_is_tracked(receiver, "L-h1")) die("a late SET ended a sign-in made after it");
   if (ended.n != 0) die("on_end was called for a late SET");
   char *now = stub_put(stub, ev("account_disabled"), subject, NULL, NULL, NULL, NULL);
+  must_poll(receiver);
   must_poll(receiver);
   if (!stub_has(stub, 0, now)) die("the SET was not acknowledged");
   if (iya_wsfed_receiver_is_tracked(receiver, "L-h1")) die("a SET issued after the sign-in did not end it");
