@@ -178,6 +178,13 @@ class Transmitter {
     return jti;
   }
 
+  // From now on the discovery document names jwks_uri twice, the first time
+  // with an address that does not answer.
+  void repeat_in_discovery() {
+    std::lock_guard<std::mutex> lock(mu_);
+    repeat_ = true;
+  }
+
   void clear() {
     std::lock_guard<std::mutex> lock(mu_);
     sets_.clear();
@@ -212,7 +219,8 @@ class Transmitter {
     std::string path = target.substr(0, target.find('?'));
     std::lock_guard<std::mutex> lock(mu_);
     if (path == "/.well-known/ssf-configuration") {
-      return answer(200, "{\"issuer\":\"" + base + "\",\"jwks_uri\":\"" + base + "/jwks\",\"configuration_endpoint\":\"" + base +
+      return answer(200, "{\"issuer\":\"" + base + "\"," + (repeat_ ? "\"jwks_uri\":\"" + base + "/nowhere\"," : std::string()) +
+                             "\"jwks_uri\":\"" + base + "/jwks\",\"configuration_endpoint\":\"" + base +
                              "/ssf/stream\",\"delivery_methods_supported\":[\"urn:ietf:rfc:8936\"],\"add_subject_endpoint\":\"" +
                              base + "/ssf/subjects:add\",\"remove_subject_endpoint\":\"" + base + "/ssf/subjects:remove\"}");
     }
@@ -242,6 +250,7 @@ class Transmitter {
   std::string jwk_;
   std::mutex mu_;
   bool created_ = false;
+  bool repeat_ = false;
   std::map<std::string, std::string> sets_;
   std::vector<std::pair<std::string, std::string>> subject_calls_;
   std::unique_ptr<HttpServer> server_;
@@ -791,6 +800,28 @@ void concurrency_demo_idle_client_does_not_block_others() {
   app.Close();
 }
 
+// A transmitter answer that names a member twice is refused: Start fails on
+// such a discovery document, and succeeds on the same document without the
+// repeat.
+void ssf_repeated_member_refused() {
+  Transmitter tx;
+  {
+    SignalsReceiver plain(tx.base, no_end, quiet_options(60000, false));
+    plain.Start();
+    plain.Stop();
+  }
+  tx.repeat_in_discovery();
+  SignalsReceiver repeated(tx.base, no_end, quiet_options(60000, false));
+  bool refused = false;
+  try {
+    repeated.Start();
+  } catch (const std::exception &) {
+    refused = true;
+  }
+  expect(refused, "Start accepted a discovery document that names jwks_uri twice");
+  repeated.Stop();
+}
+
 struct Case {
   const char *name;
   void (*run)();
@@ -808,6 +839,7 @@ const Case kCases[] = {
     {"concurrency_demo_revocation_ends_only_its_subject", concurrency_demo_revocation_ends_only_its_subject},
     {"concurrency_demo_serves_users_in_parallel", concurrency_demo_serves_users_in_parallel},
     {"concurrency_demo_idle_client_does_not_block_others", concurrency_demo_idle_client_does_not_block_others},
+    {"ssf_repeated_member_refused", ssf_repeated_member_refused},
 };
 
 }  // namespace

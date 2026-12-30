@@ -394,7 +394,10 @@ JwsVerified VerifyCompactJws(const std::string &token, const std::string &keys_j
   try {
     header = parse_jose_json(header_raw);
     payload = parse_jose_json(payload_raw);
-  } catch (const failure &) {
+  } catch (const failure &e) {
+    std::string why = e.what();
+    // The one parse failure worth naming; the rest are "not JSON".
+    if (why.find("nesting is limited") != std::string::npos) fail("signature", "the SET's header or payload: " + why);
     fail("signature", "the SET's header or payload is not JSON");
   }
   if (header.type != Json::Object || payload.type != Json::Object) fail("signature", "the SET's header or payload is not JSON");
@@ -412,7 +415,12 @@ JwsVerified VerifyCompactJws(const std::string &token, const std::string &keys_j
     fail("signature", "the SET's header has a crit member this receiver does not understand");
   }
   std::string kid = string_of(header.get("kid"));
-  Json keys = parse_json(keys_json.empty() ? "{\"keys\":[]}" : keys_json);
+  Json keys;
+  try {
+    keys = parse_jose_json(keys_json.empty() ? "{\"keys\":[]}" : keys_json);
+  } catch (const failure &e) {
+    fail("signature", std::string("the transmitter's JWKS is not usable JSON: ") + e.what());
+  }
   const Json *list = keys.type == Json::Array ? &keys : keys.get("keys");
   std::vector<sigalg::Jwk> candidates;
   if (list && list->type == Json::Array) {
@@ -658,10 +666,12 @@ struct SignalsReceiver::Impl {
       fail("ssf", "verification answered " + itoa_i(answer.status));
   }
 
-  Json parse_body(const std::string &body) {
+  // unique_names: a member named twice is refused, as in a JOSE header. Every
+  // answer from the transmitter (discovery, the JWKS, polls) is read that way.
+  Json parse_body(const std::string &body, bool unique_names) {
     if (body.empty()) return Json();
     try {
-      return parse_json(body);
+      return unique_names ? parse_jose_json(body) : parse_json(body);
     } catch (const failure &) {
       Json text;
       text.type = Json::String;
@@ -673,7 +683,7 @@ struct SignalsReceiver::Impl {
   Json discover() {
     std::string url = transmitter + "/.well-known/ssf-configuration";
     HttpResult answer = call("GET", url, nullptr);
-    Json config = parse_body(answer.body);
+    Json config = parse_body(answer.body, true);
     if (answer.status != 200 || config.type != Json::Object || string_of(config.get("configuration_endpoint")).empty() ||
         string_of(config.get("jwks_uri")).empty()) {
       fail("ssf", url + " answered " + itoa_i(answer.status) + " without a usable transmitter configuration");
@@ -697,7 +707,7 @@ struct SignalsReceiver::Impl {
     std::string uri = string_of(config.get("jwks_uri"));
     lock.unlock();
     HttpResult answer = call("GET", uri, nullptr);
-    Json body = parse_body(answer.body);
+    Json body = parse_body(answer.body, true);
     bool has_keys = body.type == Json::Object && body.get("keys");
     if (answer.status != 200 || !has_keys) fail("ssf", "the transmitter's JWKS answered " + itoa_i(answer.status));
     lock.lock();
@@ -744,7 +754,7 @@ struct SignalsReceiver::Impl {
     std::string line;
     try {
       HttpResult answer = call("PATCH", endpoint, &body);
-      Json updated = parse_body(answer.body);
+      Json updated = parse_body(answer.body, true);
       if (answer.status == 200 && updated.type == Json::Object && string_of(updated.get("stream_id")) == stream_id) {
         const Json *delivery = stream.get("delivery");
         if (!updated.has("delivery") && delivery) j_put(updated, "delivery", *delivery);
@@ -767,7 +777,7 @@ struct SignalsReceiver::Impl {
       endpoint = string_of(config.get("configuration_endpoint"));
     }
     HttpResult answer = call("GET", endpoint, nullptr);
-    Json parsed = parse_body(answer.body);
+    Json parsed = parse_body(answer.body, true);
     if (answer.status == 200) {
       std::vector<const Json *> all;
       if (parsed.type == Json::Array) {
@@ -794,7 +804,7 @@ struct SignalsReceiver::Impl {
     j_put(body, "events_requested", std::move(events));
     if (!description.empty()) j_put(body, "description", j_string(description));
     answer = call("POST", endpoint, &body);
-    parsed = parse_body(answer.body);
+    parsed = parse_body(answer.body, true);
     if ((answer.status != 200 && answer.status != 201) || parsed.type != Json::Object || string_of(parsed.get("stream_id")).empty()) {
       std::string text = answer.body.size() > 300 ? answer.body.substr(0, 300) : answer.body;
       fail("ssf", "creating a stream at " + endpoint + " answered " + itoa_i(answer.status) + ": " + text);
@@ -960,7 +970,7 @@ struct SignalsReceiver::Impl {
       std::string text = answer.body.size() > 300 ? answer.body.substr(0, 300) : answer.body;
       fail("ssf", "the poll answered " + itoa_i(answer.status) + ": " + text);
     }
-    Json payload = parse_body(answer.body);
+    Json payload = parse_body(answer.body, true);
     const Json *sets = payload.type == Json::Object ? payload.get("sets") : nullptr;
     if (sets && sets->type == Json::Object) {
       for (const auto &kv : sets->obj) {

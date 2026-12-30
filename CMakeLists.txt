@@ -230,6 +230,7 @@ set(CONCURRENCY_CASES
   concurrency_demo_revocation_ends_only_its_subject
   concurrency_demo_serves_users_in_parallel
   concurrency_demo_idle_client_does_not_block_others
+  ssf_repeated_member_refused
 )
 foreach(case ${CONCURRENCY_CASES})
   add_test(NAME ${case} COMMAND wsfed_concurrency ${case})

@@ -122,7 +122,7 @@ class JsonParser {
   Json value() {
     char c = peek();
     if (c == '{' || c == '[') {
-      if (++depth_ > kMaxDepth) fail("config", "the configuration must be an object");
+      if (++depth_ > kMaxDepth) fail("config", "JSON nesting is limited to 64 levels");
       Json nested = c == '{' ? object() : array();
       depth_--;
       return nested;
