@@ -751,6 +751,8 @@ void TestHandlerAndOnEndErrorsAreStillAcknowledged(void) {
   for (int i = 0; i < 3; i++) must_poll(receiver);
   if (!stub_has(stub, 0, j1) || !stub_has(stub, 0, j2)) die("acks");
   if (stub_has(stub, 1, j1) || stub_has(stub, 1, j2)) die("errs");
+  /* The receiver's own rows go first, whatever the callback does. */
+  if (iya_wsfed_receiver_is_tracked(receiver, "L-d1")) die("a throwing onEndSessions kept the tracked row");
   int saw1 = 0, saw2 = 0;
   for (int i = 0; i < seen.n; i++) {
     if (strcmp(seen.jti[i], j1) == 0) saw1 = 1;

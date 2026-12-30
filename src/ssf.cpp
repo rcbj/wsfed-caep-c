@@ -1018,15 +1018,14 @@ struct SignalsReceiver::Impl {
       }
       if (payload.get("txn") && payload.get("txn")->type == Json::String) event.txn = payload.get("txn")->text;
       if (ends) {
+        // The library's own removals first, then the application's: a
+        // callback that throws cannot keep a row this receiver tracks.
+        for (const auto &local : sessions) forget(local);
         try {
           on_end(sessions, event);
         } catch (const std::exception &ex) {
           note("error", "ssf: onEndSessions threw for " + event_type_name(event.type) + " (SET " + jti +
                             " is still acknowledged): " + ex.what());
-          event.ended = false;
-        }
-        if (event.ended) {
-          for (const auto &local : sessions) forget(local);
         }
       }
       std::vector<HandlerFn> handlers_now;

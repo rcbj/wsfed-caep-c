@@ -27,7 +27,7 @@ This library holds no token: a WS-Federation session is the application's. Two t
 | Wiping | **On**: keys and every decrypted row are wiped with `OPENSSL_cleanse` when released. |
 | Process hardening | **Off**; the library never calls it. |
 
-What this library does **not** do, because it caches no tokens: key providers for a shared store and compare-and-set refresh. WS-Federation issues no refresh token, and the index lives in one process (README, *Thread safety*). A session removed by an event is removed from the index once `onEndSessions` returns; the application removes it from its own store there.
+What this library does **not** do, because it caches no tokens: key providers for a shared store and compare-and-set refresh. WS-Federation issues no refresh token, and the index lives in one process (README, *Thread safety*). A session an event ends is removed from the index first, and then `onEndSessions` is called, where the application removes it from its own store. If `onEndSessions` throws (or returns an error from C), that is logged and the SET is still acknowledged.
 
 After an upgrade nothing persists to change: both caches live only in memory and start empty.
 
