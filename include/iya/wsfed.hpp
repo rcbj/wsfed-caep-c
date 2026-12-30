@@ -229,6 +229,11 @@ class SignalsReceiver {
     // default.
     int64_t idle_timeout_sec = 0;
     int64_t absolute_lifetime_sec = 2592000;
+    // A tracked session an event ends that cannot be removed: the SET is
+    // delivered again for this long from its first failure, then refused
+    // and the removal retried on every poll until the bound plus the
+    // absolute lifetime (30 days when off) plus 60 s. Default 900.
+    int64_t removal_retry_sec = 900;
 #if IYA_WSFED_PEP
     // Non-owning. Events and the application subject are asked only when
     // this PEP wants them (local mode, or a central Permit cache).

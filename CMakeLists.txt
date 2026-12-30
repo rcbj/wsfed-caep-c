@@ -241,6 +241,7 @@ set(CONCURRENCY_CASES
   tc_hardening
   tc_concurrency_sealed_index
   ssf_repeated_member_refused
+  ssf_lost_take_is_a_removal_failure
 )
 foreach(case ${CONCURRENCY_CASES})
   add_test(NAME ${case} COMMAND wsfed_concurrency ${case})

@@ -797,8 +797,12 @@ void iya_wsfed_receiver_end_on(iya_wsfed_receiver *receiver, const char *event_t
 void iya_wsfed_receiver_set_session_lifetimes(iya_wsfed_receiver *receiver, long long idle_timeout_sec,
                                               long long absolute_lifetime_sec) {
   if (!receiver) return;
-  reinterpret_cast<ReceiverBox *>(receiver)->receiver.SetSessionLifetimes(static_cast<int64_t>(idle_timeout_sec),
-                                                                           static_cast<int64_t>(absolute_lifetime_sec));
+  try {
+    reinterpret_cast<ReceiverBox *>(receiver)->receiver.SetSessionLifetimes(
+        static_cast<int64_t>(idle_timeout_sec), static_cast<int64_t>(absolute_lifetime_sec));
+  } catch (const std::exception &ex) {
+    std::fprintf(stderr, "wsfed: error: iya_wsfed_receiver_set_session_lifetimes: %s\n", ex.what());
+  }
 }
 
 int iya_wsfed_harden_process(unsigned flags, iya_wsfed_error *err) {

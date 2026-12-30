@@ -8,6 +8,7 @@
 
 #include "b64.hpp"
 #include "demo.hpp"
+#include "detail.hpp"
 #include "iya/wsfed.hpp"
 #include "iya_wsfed.h"
 #include "token_cache.hpp"
@@ -179,6 +180,12 @@ class Transmitter {
     std::lock_guard<std::mutex> lock(mu_);
     sets_[jti] = token;
     return jti;
+  }
+
+  // True while jti is still queued: neither acknowledged nor refused.
+  bool pending(const std::string &jti) {
+    std::lock_guard<std::mutex> lock(mu_);
+    return sets_.count(jti) > 0;
   }
 
   // From now on the discovery document names jwks_uri twice, the first time
@@ -597,6 +604,51 @@ void concurrency_track_and_untrack_of_one_person() {
   expect(wrong == 0, std::to_string(wrong) + " of " + std::to_string(rounds) + " rounds left a tracked person removed at the transmitter");
 }
 
+// A session whose removal keeps losing (the test hook) is a removal failure:
+// it stays tracked, the SET is not acknowledged within the bound and on_end
+// is not told; past the bound the SET is refused, and the retry removes the
+// session once it can.
+void ssf_lost_take_is_a_removal_failure() {
+  for (int past = 0; past < 2; past++) {
+    Transmitter tx;
+    std::mutex ended_mu;
+    std::vector<std::string> ended;
+    SignalsReceiver::Options options = quiet_options(600000, false);
+    if (past) options.removal_retry_sec = 0;
+    SignalsReceiver receiver(
+        tx.base,
+        [&](const std::vector<std::string> &sessions, const SignalEvent &) {
+          std::lock_guard<std::mutex> lock(ended_mu);
+          ended.insert(ended.end(), sessions.begin(), sessions.end());
+        },
+        options);
+    receiver.Start();
+    receiver.Track("L-lost", "n", "", "", "urn:uuid:lost", "");
+    iya::wsfed::test_take_if_always_loses(true);
+    std::string jti = tx.put("https://schemas.openid.net/secevent/risc/event-type/account-disabled",
+                             "{\"format\":\"iss_sub\",\"iss\":\"" + tx.base + "\",\"sub\":\"urn:uuid:lost\"}");
+    receiver.PollOnce();
+    receiver.PollOnce();
+    expect(receiver.IsTracked("L-lost"), "a session whose removal lost stays tracked");
+    {
+      std::lock_guard<std::mutex> lock(ended_mu);
+      expect(ended.empty(), "on_end is not told of a session that was not removed");
+    }
+    if (!past) {
+      expect(tx.pending(jti), "the SET is not acknowledged within the bound");
+    } else {
+      expect(!tx.pending(jti), "past the bound the SET is refused");
+      iya::wsfed::test_take_if_always_loses(false);
+      receiver.PollOnce();
+      expect(!receiver.IsTracked("L-lost"), "the local retry removes the session");
+      std::lock_guard<std::mutex> lock(ended_mu);
+      expect(ended.size() == 1 && ended[0] == "L-lost", "on_end is told by the retry");
+    }
+    iya::wsfed::test_take_if_always_loses(false);
+    receiver.Stop();
+  }
+}
+
 // --- finding: the C getters return per-call copies -------------------------
 
 int c_end_ok(const iya_wsfed_event *, void *, char *, size_t) { return 0; }
@@ -928,6 +980,7 @@ const Case kCases[] = {
     {"tc_hardening", tc_hardening},
     {"tc_concurrency_sealed_index", tc_concurrency_sealed_index},
     {"ssf_repeated_member_refused", ssf_repeated_member_refused},
+    {"ssf_lost_take_is_a_removal_failure", ssf_lost_take_is_a_removal_failure},
 };
 
 }  // namespace
