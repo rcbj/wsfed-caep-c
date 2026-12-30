@@ -784,6 +784,37 @@ int iya_wsfed_receiver_is_tracked(const iya_wsfed_receiver *receiver, const char
   return reinterpret_cast<const ReceiverBox *>(receiver)->receiver.IsTracked(or_empty(local_id)) ? 1 : 0;
 }
 
+void iya_wsfed_receiver_end_on(iya_wsfed_receiver *receiver, const char *event_type, int ends) {
+  if (!receiver || !event_type) return;
+  try {
+    reinterpret_cast<ReceiverBox *>(receiver)->receiver.EndOn(event_type, ends != 0);
+  } catch (const std::exception &ex) {
+    // Out of memory, say: no C++ exception crosses into C.
+    std::fprintf(stderr, "wsfed: error: iya_wsfed_receiver_end_on: %s\n", ex.what());
+  }
+}
+
+void iya_wsfed_receiver_set_session_lifetimes(iya_wsfed_receiver *receiver, long long idle_timeout_sec,
+                                              long long absolute_lifetime_sec) {
+  if (!receiver) return;
+  try {
+    reinterpret_cast<ReceiverBox *>(receiver)->receiver.SetSessionLifetimes(
+        static_cast<int64_t>(idle_timeout_sec), static_cast<int64_t>(absolute_lifetime_sec));
+  } catch (const std::exception &ex) {
+    std::fprintf(stderr, "wsfed: error: iya_wsfed_receiver_set_session_lifetimes: %s\n", ex.what());
+  }
+}
+
+int iya_wsfed_harden_process(unsigned flags, iya_wsfed_error *err) {
+  try {
+    iya::wsfed::HardenProcess(flags);
+    return 0;
+  } catch (const std::exception &ex) {
+    report_std(err, ex);
+    return -1;
+  }
+}
+
 int iya_wsfed_receiver_subjects_health(const iya_wsfed_receiver *receiver, iya_wsfed_subjects_health *out) {
   if (!out) return 1;
   std::memset(out, 0, sizeof *out);

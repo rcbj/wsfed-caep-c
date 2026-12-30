@@ -174,7 +174,8 @@ std::string clip_runes(const std::string &value, int n) {
 
 ReplayCache::ReplayCache(int max_entries) : max_(max_entries <= 0 ? 10000 : max_entries) {}
 
-bool ReplayCache::check_and_record(const std::string &id, int64_t expires_ms) {
+bool ReplayCache::check_and_record(const std::string &id_in, int64_t expires_ms) {
+  std::string id = tokencache::SlotKey(&key_, "wsfed-replay", id_in);
   std::lock_guard<std::mutex> lock(mu_);
   int64_t now = now_ms();
   auto it = entries_.find(id);

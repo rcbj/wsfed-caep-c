@@ -6,6 +6,7 @@
 #include "crypto.hpp"
 #include "json.hpp"
 #include "sigalg.hpp"
+#include "token_cache.hpp"
 #include "xml.hpp"
 
 #include <cstdint>
@@ -36,6 +37,10 @@ HttpResult http_send(const std::string &method, const std::string &url,
 
 std::string itoa_i(long long n);
 int64_t now_ms();
+#ifdef IYA_WSFED_TEST_HOOKS
+// Test only: the session index's compare-and-take loses every race.
+void test_take_if_always_loses(bool on);
+#endif
 bool parse_instant(const std::string &value, const std::string &what, int64_t &ms_out);
 std::string iso_time(int64_t ms);
 std::string random_hex(size_t nbytes);
@@ -102,6 +107,8 @@ IdpInfo read_idp_metadata(const std::string &xml, const std::string &entity_id);
 // for its key type (content ciphers, CBC only with allow_cbc).
 std::string write_rp_metadata(const std::string &realm, const std::string &reply, const std::string &cert_pem, EVP_PKEY *key, bool allow_cbc);
 
+// Assertions already accepted, kept as HMAC-SHA-256 of the id under a random
+// key made with the cache (docs/token-cache.md).
 class ReplayCache {
  public:
   explicit ReplayCache(int max_entries = 10000);
@@ -109,6 +116,7 @@ class ReplayCache {
 
  private:
   std::mutex mu_;
+  tokencache::SecretKey key_ = tokencache::SecretKey::Random();
   std::map<std::string, int64_t> entries_;
   int max_;
 };

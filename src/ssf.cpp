@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "detail.hpp"
+#include "token_cache.hpp"
 #include "json_names.hpp"
 
 #include <algorithm>
@@ -10,6 +11,11 @@
 #include <condition_variable>
 #include <cstdio>
 #include <functional>
+#include <limits>
+#include <deque>
+#include <set>
+#include <list>
+#include <map>
 #include <optional>
 #include <thread>
 
@@ -195,74 +201,238 @@ class SubjectLocks {
   std::map<std::string, std::shared_ptr<Entry>> entries_;
 };
 
+// What the receiver knows of the application's sign-ins (docs/token-cache.md):
+// each row is sealed (AES-256-GCM) under a random key made with the index and
+// held only in memory, and found by HMAC-SHA-256 of its id, person, email and
+// IdP session, never by the values. A row idle for idle_ms or older than
+// absolute_ms (0 is off) is gone at the next read.
+#ifdef IYA_WSFED_TEST_HOOKS
+// Test only: take_if loses every race (test_take_if_always_loses). Built
+// only with the tests, so no shipped library carries it.
+std::atomic<bool> g_take_if_always_loses{false};
+#endif
+
 class SessionIndex {
+  struct Held {
+    std::string person;
+    std::string email;
+    std::string idp_session;
+    int64_t expires_at_ms = 0;
+    int64_t created_ms = 0;
+    int64_t last_used_ms = 0;
+    std::string sealed;
+    // Where the row is in order_, oldest first.
+    std::list<std::string>::iterator pos;
+  };
+
  public:
-  void add(Session session) {
+  void set_lifetimes(int64_t idle_sec, int64_t absolute_sec) {
     std::lock_guard<std::mutex> lock(mu_);
-    if (static_cast<int>(sessions_.size()) >= max_ && !sessions_.count(session.local_id)) {
-      // Expired sessions go first; only then the oldest key.
-      int64_t now = now_ms();
+    // Seconds to milliseconds, clamped so a huge value cannot overflow: past
+    // the clamp (about 292 million years) it is as good as off.
+    constexpr int64_t kMaxSec = std::numeric_limits<int64_t>::max() / 1000;
+    idle_ms_ = idle_sec <= 0 ? 0 : (idle_sec > kMaxSec ? kMaxSec : idle_sec) * 1000;
+    absolute_ms_ = absolute_sec <= 0 ? 0 : (absolute_sec > kMaxSec ? kMaxSec : absolute_sec) * 1000;
+  }
+  int64_t absolute_lifetime_ms() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return absolute_ms_;
+  }
+  void add(Session session) {
+    if (!session.email.empty()) session.email = lower_copy(session.email);
+    std::string slot = hash("wsfed-session-id", session.local_id);
+    Held held;
+    held.person = session.person.empty() ? std::string() : hash("wsfed-person", session.person);
+    held.email = session.email.empty() ? std::string() : hash("wsfed-email", session.email);
+    held.idp_session = session.idp_session.empty() ? std::string() : hash("wsfed-idp-session", session.idp_session);
+    held.expires_at_ms = session.expires_at_ms;
+    held.created_ms = now_ms();
+    held.last_used_ms = held.created_ms;
+    std::string plain = plain_of(session);
+    held.sealed = tokencache::Seal(key_, "memory", kNs, slot, plain);
+    tokencache::Wipe(plain);
+    std::lock_guard<std::mutex> lock(mu_);
+    auto again = sessions_.find(slot);
+    if (again != sessions_.end()) erase(again);
+    if (static_cast<int>(sessions_.size()) >= max_) {
+      // Dead rows go first; only then the oldest.
       for (auto it = sessions_.begin(); it != sessions_.end();) {
-        if (it->second.expired(now)) it = sessions_.erase(it);
+        if (!live(it->second, held.created_ms)) it = erase(it);
         else ++it;
       }
-      while (static_cast<int>(sessions_.size()) >= max_ && !sessions_.empty()) sessions_.erase(sessions_.begin());
+      while (static_cast<int>(sessions_.size()) >= max_ && !order_.empty()) erase(sessions_.find(order_.front()));
     }
-    if (!session.email.empty()) session.email = lower_copy(session.email);
-    sessions_[session.local_id] = std::move(session);
+    held.pos = order_.insert(order_.end(), slot);
+    sessions_[slot] = std::move(held);
   }
   void remove(const std::string &id) {
+    std::string slot = hash("wsfed-session-id", id);
     std::lock_guard<std::mutex> lock(mu_);
-    sessions_.erase(id);
+    auto found = sessions_.find(slot);
+    if (found != sessions_.end()) erase(found);
   }
-  std::vector<std::string> find(const std::function<bool(const Session &)> &match) {
+  std::vector<std::string> by_person(const std::string &person) {
+    std::string want = hash("wsfed-person", person);
+    return find([&](const Held &h) { return !h.person.empty() && tokencache::Same(h.person, want); });
+  }
+  std::vector<std::string> by_email(const std::string &email) {
+    std::string want = hash("wsfed-email", lower_copy(email));
+    return find([&](const Held &h) { return !h.email.empty() && tokencache::Same(h.email, want); });
+  }
+  std::vector<std::string> by_idp(const std::string &idp) {
+    std::string want = hash("wsfed-idp-session", idp);
+    return find([&](const Held &h) { return !h.idp_session.empty() && tokencache::Same(h.idp_session, want); });
+  }
+  // Every session of the people (or, without a person, the email addresses)
+  // the rows of this IdP session belong to, those rows included.
+  std::vector<std::string> by_account_of_idp(const std::string &idp) {
+    std::string want = hash("wsfed-idp-session", idp);
+    auto of_session = [&](const Held &h) { return !h.idp_session.empty() && tokencache::Same(h.idp_session, want); };
+    std::vector<std::string> people;
+    std::vector<std::string> mails;
+    find([&](const Held &h) {
+      if (of_session(h)) {
+        if (!h.person.empty()) people.push_back(h.person);
+        else if (!h.email.empty()) mails.push_back(h.email);
+      }
+      return false;
+    });
+    auto among = [](const std::vector<std::string> &hashes, const std::string &h) {
+      bool hit = false;
+      for (const auto &one : hashes) hit = tokencache::Same(one, h) || hit;
+      return hit;
+    };
+    return find([&](const Held &h) {
+      return of_session(h) || (!h.person.empty() && among(people, h.person)) ||
+             (h.person.empty() && !h.email.empty() && among(mails, h.email));
+    });
+  }
+  // True for a live row; counts as use (written at most once a minute).
+  bool contains(const std::string &id) {
+    std::string slot = hash("wsfed-session-id", id);
+    std::lock_guard<std::mutex> lock(mu_);
+    auto found = sessions_.find(slot);
+    int64_t now = now_ms();
+    if (found == sessions_.end() || !live(found->second, now)) return false;
+    if (now - found->second.last_used_ms >= 60000) found->second.last_used_ms = now;
+    return true;
+  }
+  std::optional<Session> get(const std::string &id) {
+    std::string slot = hash("wsfed-session-id", id);
+    std::lock_guard<std::mutex> lock(mu_);
+    auto found = sessions_.find(slot);
+    if (found == sessions_.end()) return std::nullopt;
+    return open(slot, found->second);
+  }
+  // Removes and returns id's session only while its subject key is still key.
+  // The test hook (take_if_always_loses) makes it lose every time.
+  std::optional<Session> take_if(const std::string &id, const std::string &key) {
+#ifdef IYA_WSFED_TEST_HOOKS
+    if (g_take_if_always_loses.load()) return std::nullopt;
+#endif
+    std::string slot = hash("wsfed-session-id", id);
+    std::lock_guard<std::mutex> lock(mu_);
+    auto found = sessions_.find(slot);
+    if (found == sessions_.end()) return std::nullopt;
+    std::optional<Session> session = open(slot, found->second);
+    if (!session) {
+      erase(found);
+      return std::nullopt;
+    }
+    if (session->subject_key() != key) return std::nullopt;
+    erase(found);
+    return session;
+  }
+  // Those of ids whose session began at or before cut_ms; one with no known
+  // start time counts as covered.
+  std::vector<std::string> created_at_or_before(const std::vector<std::string> &ids, int64_t cut_ms) {
+    std::vector<std::string> out;
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto &id : ids) {
+      auto found = sessions_.find(hash("wsfed-session-id", id));
+      if (found == sessions_.end() || found->second.created_ms <= 0 || found->second.created_ms <= cut_ms)
+        out.push_back(id);
+    }
+    return out;
+  }
+
+ private:
+  static constexpr const char *kNs = "wsfed-session";
+
+  // Erases a row and its place in order_; mu_ is held.
+  std::map<std::string, Held>::iterator erase(std::map<std::string, Held>::iterator it) {
+    order_.erase(it->second.pos);
+    return sessions_.erase(it);
+  }
+
+  std::string hash(const char *what, const std::string &value) const { return tokencache::SlotKey(&index_key_, what, value); }
+
+  bool live(const Held &h, int64_t now) const {
+    if (h.expires_at_ms > 0 && h.expires_at_ms <= now) return false;
+    if (absolute_ms_ > 0 && now - h.created_ms >= absolute_ms_) return false;
+    if (idle_ms_ > 0 && now - h.last_used_ms >= idle_ms_) return false;
+    return true;
+  }
+
+  static std::string plain_of(const Session &s) {
+    std::string out = s.local_id;
+    out.push_back('\0');
+    out += s.person;
+    out.push_back('\0');
+    out += s.email;
+    out.push_back('\0');
+    out += s.idp_session;
+    return out;
+  }
+
+  std::optional<Session> open(const std::string &slot, const Held &h) const {
+    std::string plain;
+    if (!tokencache::Open(key_, kNs, slot, h.sealed, plain)) return std::nullopt;
+    std::vector<std::string> parts;
+    size_t start = 0;
+    for (size_t i = 0; i <= plain.size(); i++) {
+      if (i == plain.size() || plain[i] == '\0') {
+        parts.push_back(plain.substr(start, i - start));
+        start = i + 1;
+      }
+    }
+    tokencache::Wipe(plain);
+    if (parts.size() != 4) return std::nullopt;
+    Session session;
+    session.local_id = parts[0];
+    session.person = parts[1];
+    session.email = parts[2];
+    session.idp_session = parts[3];
+    session.expires_at_ms = h.expires_at_ms;
+    return session;
+  }
+
+  std::vector<std::string> find(const std::function<bool(const Held &)> &match) {
     std::lock_guard<std::mutex> lock(mu_);
     std::vector<std::string> out;
     int64_t now = now_ms();
     for (auto it = sessions_.begin(); it != sessions_.end();) {
-      if (it->second.expired(now)) it = sessions_.erase(it);
-      else ++it;
-    }
-    for (const auto &kv : sessions_) {
-      if (match(kv.second)) out.push_back(kv.first);
+      if (!live(it->second, now)) {
+        it = erase(it);
+        continue;
+      }
+      if (match(it->second)) {
+        auto session = open(it->first, it->second);
+        if (session) out.push_back(session->local_id);
+      }
+      ++it;
     }
     return out;
   }
-  std::vector<std::string> by_person(const std::string &person) {
-    return find([&](const Session &s) { return s.person == person; });
-  }
-  std::vector<std::string> by_email(const std::string &email) {
-    std::string wanted = lower_copy(email);
-    return find([&](const Session &s) { return s.email == wanted; });
-  }
-  std::vector<std::string> by_idp(const std::string &idp) {
-    return find([&](const Session &s) { return s.idp_session == idp; });
-  }
-  bool contains(const std::string &id) {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto found = sessions_.find(id);
-    return found != sessions_.end() && !found->second.expired(now_ms());
-  }
-  std::optional<Session> get(const std::string &id) {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto found = sessions_.find(id);
-    if (found == sessions_.end()) return std::nullopt;
-    return found->second;
-  }
-  // Removes and returns id's session only while its subject key is still key.
-  std::optional<Session> take_if(const std::string &id, const std::string &key) {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto found = sessions_.find(id);
-    if (found == sessions_.end() || found->second.subject_key() != key) return std::nullopt;
-    Session session = std::move(found->second);
-    sessions_.erase(found);
-    return session;
-  }
 
- private:
   std::mutex mu_;
-  std::map<std::string, Session> sessions_;
+  tokencache::SecretKey key_ = tokencache::SecretKey::Random();
+  tokencache::SecretKey index_key_ = tokencache::SecretKey::Random();
+  std::map<std::string, Held> sessions_;
+  std::list<std::string> order_;
   int max_ = 100000;
+  int64_t idle_ms_ = 0;
+  int64_t absolute_ms_ = 2592000LL * 1000;
 };
 
 struct Flight {
@@ -298,6 +468,10 @@ const std::vector<std::string> &default_ending() {
 }
 
 }  // namespace
+
+#ifdef IYA_WSFED_TEST_HOOKS
+void test_take_if_always_loses(bool on) { g_take_if_always_loses.store(on); }
+#endif
 
 const std::map<std::string, std::string> &EventCatalog() { return event_map(); }
 
@@ -467,6 +641,7 @@ struct SignalsReceiver::Impl {
   TlsMaterial tls;
   bool has_tls = false;
   std::vector<std::string> events_requested;
+  std::mutex end_on_mu;
   std::vector<std::string> end_on;
   SessionIndex index;
   SubjectLocks subject_locks;
@@ -605,10 +780,15 @@ struct SignalsReceiver::Impl {
     subject_call(true, session);
   }
 
-  void forget(const std::string &local_id) {
+  // kRemoved, or kNotThere (nothing to remove), or kLost when the session
+  // was re-tracked under another subject eight times while being looked at:
+  // it is left in place (it may be a newer sign-in), and the caller fails
+  // the removal so the SET is delivered again.
+  enum class Forgot { kRemoved, kNotThere, kLost };
+  Forgot forget(const std::string &local_id) {
     for (int attempt = 0; attempt < 8; attempt++) {
       auto seen = index.get(local_id);
-      if (!seen) return;
+      if (!seen) return Forgot::kNotThere;
       std::string key = seen->subject_key();
       SubjectLocks::Held held(subject_locks, key);
       // Re-tracked under another subject since the look: look again.
@@ -618,8 +798,9 @@ struct SignalsReceiver::Impl {
       if (!taken->person.empty()) others = index.by_person(taken->person);
       else if (!taken->email.empty()) others = index.by_email(taken->email);
       if (others.empty()) subject_call(false, *taken);
-      return;
+      return Forgot::kRemoved;
     }
+    return Forgot::kLost;
   }
 
   void add_application_subject() {
@@ -813,16 +994,48 @@ struct SignalsReceiver::Impl {
 
   std::vector<std::string> sessions_for(const std::string &event_type, const SubjectView &subject) {
     if (event_type == event_map().at("verification") || event_type == event_map().at("stream_updated")) return {};
-    if (subject.idp_session) {
-      auto found = index.by_idp(*subject.idp_session);
-      if (!found.empty() || event_type == event_map().at("session_revoked")) return found;
-    }
+    // Only CAEP session-revoked narrows to the session a complex subject
+    // names. Every other event is about the account: every session of its
+    // person (or email), and, when the subject names only a session, every
+    // session of the people that session belongs to.
+    if (subject.idp_session && event_type == event_map().at("session_revoked")) return index.by_idp(*subject.idp_session);
     if (subject.person) return index.by_person(*subject.person);
     if (subject.email) return index.by_email(*subject.email);
+    if (subject.idp_session) return index.by_account_of_idp(*subject.idp_session);
     return {};
   }
 
+  // The clock tolerance a SET's time is given against a session's start.
+  int64_t clock_tolerance_ms = 60000;
+
+  // Thrown by handle when a removal must be tried again: the SET is neither
+  // acknowledged nor refused, so the transmitter delivers it again.
+  struct redeliver_set : std::runtime_error {
+    using std::runtime_error::runtime_error;
+  };
+  // Thrown by handle when the SET is refused past the bound; its removal
+  // goes on the local retry list.
+  struct refuse_set : std::runtime_error {
+    using std::runtime_error::runtime_error;
+  };
+  struct LocalRetry {
+    SignalEvent event;
+    std::vector<std::string> ids;
+    int64_t cut_ms = 0;
+    int64_t deadline_ms = 0;
+  };
+  static constexpr size_t kFailuresMax = 10000;
+  static constexpr size_t kRetryBatch = 100;
+  int64_t removal_retry_ms = 900000;
+  std::map<std::string, int64_t> first_failure;
+  std::deque<std::string> first_failure_order;
+  std::set<std::string> evicted_failures;
+  std::deque<std::string> evicted_order;
+  std::deque<LocalRetry> local_retry;
+
   void handle(const std::string &jti, const std::string &token) {
+    const int64_t arrived_ms = now_ms();
+    std::vector<LocalRetry> failed;
     Json keyset = jwks(false);
     JwsVerified verified;
     try {
@@ -884,8 +1097,29 @@ struct SignalsReceiver::Impl {
       }
       SubjectView subject;
       if (sub && sub->type == Json::Object) subject = SubjectOf(json_dump(*sub), issuer);
-      auto sessions = sessions_for(event_kv.first, subject);
-      bool ends = contains_str(end_on, event_kv.first) && !sessions.empty();
+      // Only sessions that began at or before the event (the earlier of its
+      // iat and its arrival, plus the clock tolerance) are ended: a SET that
+      // arrives late does not end a sign-in made after it.
+      // The first failed delivery of this SET too: a redelivery must not
+      // widen what it ends to sign-ins made since.
+      int64_t since_ms = arrived_ms;
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        auto first = first_failure.find(jti);
+        if (first != first_failure.end() && first->second < since_ms) since_ms = first->second;
+      }
+      if (const Json *iat = payload.get("iat")) {
+        double n = 0;
+        if (iat->type == Json::Number && json_as_float(*iat, n) && n > 0 && n * 1000 < static_cast<double>(since_ms))
+          since_ms = static_cast<int64_t>(n * 1000);
+      }
+      const int64_t cut_ms = since_ms + clock_tolerance_ms;
+      auto sessions = index.created_at_or_before(sessions_for(event_kv.first, subject), cut_ms);
+      bool ends = false;
+      {
+        std::lock_guard<std::mutex> lock(end_on_mu);
+        ends = contains_str(end_on, event_kv.first) && !sessions.empty();
+      }
       SignalEvent event;
       event.type = event_kv.first;
       event.payload_json = json_dump(event_kv.second);
@@ -899,15 +1133,45 @@ struct SignalsReceiver::Impl {
       }
       if (payload.get("txn") && payload.get("txn")->type == Json::String) event.txn = payload.get("txn")->text;
       if (ends) {
+        // The library's own removals first, then the application's: a
+        // callback that throws cannot keep a row this receiver tracks.
+        // Each on its own: one that fails is logged and the rest still go,
+        // so on_end hears of every session already forgotten.
+        std::vector<std::string> forgotten;
+        std::vector<std::string> left;
+        for (const auto &local : sessions) {
+          try {
+            // Only what this removed is told to on_end.
+            Forgot done = forget(local);
+            if (done == Forgot::kRemoved) forgotten.push_back(local);
+            else if (done == Forgot::kLost) left.push_back(local);
+          } catch (const std::exception &ex) {
+            note("error", std::string("ssf: forgetting a tracked session failed: ") + ex.what());
+            left.push_back(local);
+          } catch (...) {
+            note("error", "ssf: forgetting a tracked session failed");
+            left.push_back(local);
+          }
+        }
+        if (!left.empty()) {
+          // A removal failure, like any other: redelivered within the bound,
+          // retried here past it (failed_removal).
+          LocalRetry retry;
+          retry.event = event;
+          retry.ids = left;
+          retry.cut_ms = cut_ms;
+          failed.push_back(std::move(retry));
+        }
+        // Only the sessions actually forgotten are ended by the application.
+        event.sessions = forgotten;
         try {
-          on_end(sessions, event);
+          if (!forgotten.empty()) on_end(forgotten, event);
         } catch (const std::exception &ex) {
           note("error", "ssf: onEndSessions threw for " + event_type_name(event.type) + " (SET " + jti +
                             " is still acknowledged): " + ex.what());
-          event.ended = false;
-        }
-        if (event.ended) {
-          for (const auto &local : sessions) forget(local);
+        } catch (...) {
+          note("error", "ssf: onEndSessions threw for " + event_type_name(event.type) + " (SET " + jti +
+                            " is still acknowledged)");
         }
       }
       std::vector<HandlerFn> handlers_now;
@@ -921,14 +1185,148 @@ struct SignalsReceiver::Impl {
           handler(event);
         } catch (const std::exception &ex) {
           note("error", "ssf: a handler for " + event.type + " threw (SET " + jti + " is still acknowledged): " + ex.what());
+        } catch (...) {
+          note("error", "ssf: a handler for " + event.type + " threw (SET " + jti + " is still acknowledged)");
         }
       }
     }
+    if (!failed.empty()) failed_removal(jti, payload, std::move(failed), arrived_ms);
+    else forget_failure(jti);
+  }
+
+  // A session an event ends that could not be removed: within
+  // removal_retry_ms of the SET's first failure (and of its iat) the SET is
+  // neither acknowledged nor refused, so it is delivered again; past that it
+  // is refused and the removal goes on the local retry list, which every
+  // poll tries until it succeeds or reaches its deadline (the bound plus the
+  // absolute lifetime, 30 days when off, plus 60 s, from the first failure).
+  void failed_removal(const std::string &jti, const Json &payload, std::vector<LocalRetry> failed,
+                      int64_t arrived_ms) {
+    int64_t now = now_ms();
+    // A first failure is recorded at the SET's arrival, the time its cut-off
+    // is taken from.
+    int64_t first = arrived_ms;
+    bool evicted = false;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      auto it = first_failure.find(jti);
+      if (it != first_failure.end()) {
+        first = it->second;
+      } else if (evicted_failures.count(jti)) {
+        evicted = true;
+      } else {
+        while (first_failure_order.size() >= kFailuresMax) {
+          std::string gone = first_failure_order.front();
+          first_failure_order.pop_front();
+          first_failure.erase(gone);
+          if (evicted_order.size() >= kFailuresMax) {
+            evicted_failures.erase(evicted_order.front());
+            evicted_order.pop_front();
+          }
+          evicted_failures.insert(gone);
+          evicted_order.push_back(gone);
+        }
+        first_failure[jti] = arrived_ms;
+        first_failure_order.push_back(jti);
+      }
+    }
+    bool stale = evicted || now - first >= removal_retry_ms;
+    double iat = 0;
+    const Json *iat_json = payload.get("iat");
+    if (iat_json && iat_json->type == Json::Number && json_as_float(*iat_json, iat) && iat > 0 &&
+        static_cast<double>(now) - iat * 1000 >= static_cast<double>(removal_retry_ms))
+      stale = true;
+    if (!stale) throw redeliver_set("a tracked session it ends could not be removed yet");
+    int64_t lifetime_ms = index.absolute_lifetime_ms();
+    if (lifetime_ms <= 0) lifetime_ms = 2592000LL * 1000;
+    int64_t deadline = first + removal_retry_ms + lifetime_ms + 60000;
+    size_t dropped = 0;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      for (auto &one : failed) {
+        one.deadline_ms = deadline;
+        while (local_retry.size() >= kFailuresMax) {
+          local_retry.pop_front();
+          dropped++;
+        }
+        local_retry.push_back(std::move(one));
+      }
+    }
+    // Logged after mu is released: the log callback is the application's.
+    if (dropped > 0)
+      note("error", "ssf: the local list of removals to retry is full; the oldest " + itoa_i(static_cast<long long>(dropped)) +
+                        " were dropped");
+    forget_failure(jti);
+    note("error", "ssf: a tracked session a Shared Signals event ends could not be removed for " +
+                      itoa_i(removal_retry_ms / 1000) + " s; the SET is refused and the removal is retried on every poll");
+    throw refuse_set("the receiver could not apply the event yet");
+  }
+
+  void forget_failure(const std::string &jti) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (first_failure.erase(jti) == 0) return;
+    first_failure_order.erase(std::remove(first_failure_order.begin(), first_failure_order.end(), jti),
+                              first_failure_order.end());
+  }
+
+  // Tries the local list at the start of every poll: at most kRetryBatch.
+  // A session signed in after the cut-off is kept; one forgotten now is
+  // told to on_end; one still lost stays on the list.
+  void retry_locally() {
+    std::vector<LocalRetry> batch;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      while (!local_retry.empty() && batch.size() < kRetryBatch) {
+        batch.push_back(std::move(local_retry.front()));
+        local_retry.pop_front();
+      }
+    }
+    std::vector<LocalRetry> again;
+    for (auto &one : batch) {
+      if (now_ms() >= one.deadline_ms) {
+        note("error", "ssf: a removal from a Shared Signals event was still failing at its deadline; it is dropped");
+        continue;
+      }
+      std::vector<std::string> covered = index.created_at_or_before(one.ids, one.cut_ms);
+      std::vector<std::string> forgotten;
+      std::vector<std::string> left;
+      for (const auto &local : covered) {
+        try {
+          Forgot done = forget(local);
+          if (done == Forgot::kRemoved) forgotten.push_back(local);
+          else if (done == Forgot::kLost) left.push_back(local);
+        } catch (const std::exception &ex) {
+          note("error", std::string("ssf: forgetting a tracked session failed: ") + ex.what());
+          left.push_back(local);
+        } catch (...) {
+          note("error", "ssf: forgetting a tracked session failed");
+          left.push_back(local);
+        }
+      }
+      if (!forgotten.empty()) {
+        SignalEvent event = one.event;
+        event.sessions = forgotten;
+        try {
+          on_end(forgotten, event);
+        } catch (const std::exception &ex) {
+          note("error", std::string("ssf: onEndSessions threw for a retried removal: ") + ex.what());
+        } catch (...) {
+          note("error", "ssf: onEndSessions threw for a retried removal");
+        }
+      }
+      if (!left.empty()) {
+        one.ids = left;
+        again.push_back(std::move(one));
+      }
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    for (auto &one : again) local_retry.push_back(std::move(one));
   }
 
   static std::string event_type_name(const std::string &type) { return type; }
 
   bool poll_now() {
+    retry_locally();
     std::string url;
     std::vector<std::string> ack_now;
     std::map<std::string, std::pair<std::string, std::string>> errs_now;
@@ -978,11 +1376,26 @@ struct SignalsReceiver::Impl {
           handle(kv.first, text);
           std::lock_guard<std::mutex> lock(mu);
           ack.push_back(kv.first);
+        } catch (const redeliver_set &ex) {
+          // Neither acknowledged nor refused: delivered again, within the
+          // bound (failed_removal). Logged once per delivery.
+          note("error", "ssf: SET " + kv.first + " is not acknowledged and will be delivered again: " + ex.what());
+        } catch (const refuse_set &ex) {
+          std::lock_guard<std::mutex> lock(mu);
+          errs[kv.first] = {"invalid_request", ex.what()};
         } catch (const failure &ex) {
           note("warn", "ssf: SET " + kv.first + " refused: " + ex.what());
           std::string code = ex.code == "signature" ? "invalid_key" : "invalid_request";
           std::lock_guard<std::mutex> lock(mu);
           errs[kv.first] = {code, ex.what()};
+        } catch (const std::exception &ex) {
+          note("warn", "ssf: SET " + kv.first + " refused: " + ex.what());
+          std::lock_guard<std::mutex> lock(mu);
+          errs[kv.first] = {"invalid_request", ex.what()};
+        } catch (...) {
+          note("warn", "ssf: SET " + kv.first + " refused: an unexpected error");
+          std::lock_guard<std::mutex> lock(mu);
+          errs[kv.first] = {"invalid_request", "the receiver could not handle the SET"};
         }
       }
     }
@@ -1018,6 +1431,10 @@ struct SignalsReceiver::Impl {
         if (more) delay = 0;
       } catch (const std::exception &ex) {
         note("warn", std::string("ssf: poll failed: ") + ex.what());
+        delay = poll_interval_ms * 4;
+        if (delay > 60000) delay = 60000;
+      } catch (...) {
+        note("warn", "ssf: poll failed: an unexpected error");
         delay = poll_interval_ms * 4;
         if (delay > 60000) delay = 60000;
       }
@@ -1087,6 +1504,19 @@ SignalsReceiver::SignalsReceiver(std::string transmitter, EndFn on_end, Options 
   impl_->on_end = std::move(on_end);
   impl_->events_requested = default_requested();
   impl_->end_on = default_ending();
+  for (const std::string &item : options.also_end_on) {
+    if (!contains_str(impl_->end_on, item)) impl_->end_on.push_back(item);
+  }
+  impl_->index.set_lifetimes(options.idle_timeout_sec, options.absolute_lifetime_sec);
+  {
+    constexpr int64_t kMaxSec = std::numeric_limits<int64_t>::max() / 4000;
+    constexpr int64_t kMaxClockToleranceSec = 3600;
+    int64_t bound = options.removal_retry_sec < 0 ? 0 : std::min(options.removal_retry_sec, kMaxSec);
+    impl_->removal_retry_ms = bound * 1000;
+    if (options.retry_clock_tolerance_sec < 0 || options.retry_clock_tolerance_sec > kMaxClockToleranceSec)
+      fail("config", "retry_clock_tolerance_sec must be from 0 to 3600");
+    impl_->clock_tolerance_ms = options.retry_clock_tolerance_sec * 1000;
+  }
   if (options.poll_interval_ms > 0) impl_->poll_interval_ms = options.poll_interval_ms;
   if (options.max_events > 0) impl_->max_events = options.max_events;
   if (!options.subject_attribute.empty()) impl_->subject_attribute = options.subject_attribute;
@@ -1274,6 +1704,17 @@ bool SignalsReceiver::IsTracked(const std::string &local_id) const {
 }
 
 std::vector<std::string> SignalsReceiver::SessionsByPerson(const std::string &person) const { return impl_->index.by_person(person); }
+
+void SignalsReceiver::EndOn(const std::string &event_type, bool ends) {
+  std::lock_guard<std::mutex> lock(impl_->end_on_mu);
+  auto &list = impl_->end_on;
+  list.erase(std::remove(list.begin(), list.end(), event_type), list.end());
+  if (ends) list.push_back(event_type);
+}
+
+void SignalsReceiver::SetSessionLifetimes(int64_t idle_timeout_sec, int64_t absolute_lifetime_sec) {
+  impl_->index.set_lifetimes(idle_timeout_sec, absolute_lifetime_sec);
+}
 
 SignalsReceiver::SubjectsHealth SignalsReceiver::GetSubjectsHealth() const {
   if (!impl_) return SubjectsHealth{};

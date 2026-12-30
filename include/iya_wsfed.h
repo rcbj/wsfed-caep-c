@@ -183,6 +183,26 @@ void iya_wsfed_receiver_untrack(iya_wsfed_receiver *receiver, const char *local_
 /* 1 when local_id is tracked and not expired. */
 int iya_wsfed_receiver_is_tracked(const iya_wsfed_receiver *receiver, const char *local_id);
 
+/* The receiver's session index and the opt-in hardening (docs/token-cache.md).
+   iya_wsfed_receiver_end_on: whether event_type also ends the sessions it
+   names (1) or not (0). iya_wsfed_receiver_set_session_lifetimes: the idle
+   timeout and absolute lifetime in seconds (defaults 0, off, and 2592000;
+   0 turns one off). iya_wsfed_harden_process: IYA_WSFED_HARDEN_NO_DUMPS is
+   prctl(PR_SET_DUMPABLE, 0), IYA_WSFED_HARDEN_NO_CORE_FILES is
+   setrlimit(RLIMIT_CORE, 0), IYA_WSFED_HARDEN_LOCK_KEYS holds every cache key
+   made afterwards in OpenSSL's secure heap (NO_DUMPS is Linux only); 0, or -1 naming the step that failed
+   (the others apply). The library never calls it.
+   Call it before starting any thread: setting up the secure heap is not
+   safe while other threads use OpenSSL. */
+void iya_wsfed_receiver_end_on(iya_wsfed_receiver *receiver, const char *event_type, int ends);
+void iya_wsfed_receiver_set_session_lifetimes(iya_wsfed_receiver *receiver, long long idle_timeout_sec,
+                                              long long absolute_lifetime_sec);
+#define IYA_WSFED_HARDEN_NO_DUMPS 1u
+#define IYA_WSFED_HARDEN_NO_CORE_FILES 2u
+#define IYA_WSFED_HARDEN_LOCK_KEYS 4u
+#define IYA_WSFED_HARDEN_ALL 7u
+int iya_wsfed_harden_process(unsigned flags, iya_wsfed_error *err);
+
 /* What the Add Subject and Remove Subject calls have done since the receiver
    was made. Never retried: refused counts 4xx answers, failed transport
    errors and 5xx. last_error is the latest refusal or failure, or "". */
