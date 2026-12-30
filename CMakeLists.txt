@@ -32,6 +32,13 @@ include(CMakePackageConfigHelpers)
 find_package(OpenSSL 3.5 REQUIRED)
 find_package(Threads REQUIRED)
 find_package(LibXml2 REQUIRED)
+# The standard cryptography libraries (src/crypto_table.cpp says which algorithm
+# each one carries): libjwt for JWS, xmlsec1 with its OpenSSL backend for XML
+# Signature and XML Encryption. Both are found through pkg-config; the Docker
+# image builds them from their release archives (see Dockerfile).
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(IYA_LIBJWT REQUIRED IMPORTED_TARGET libjwt>=3.8.0)
+pkg_check_modules(IYA_XMLSEC REQUIRED IMPORTED_TARGET xmlsec1-openssl>=1.3.14)
 
 # The embedded PEP is iya-pep, fetched at this commit (never a branch), and only
 # with IYA_WSFED_PEP. Its own suite stays off. iya-pep installs itself (its
@@ -63,6 +70,9 @@ add_library(iya_wsfed
   src/sigalg.cpp
   src/encryption.cpp
   src/xmlenc.cpp
+  src/crypto_table.cpp
+  src/jose_std.cpp
+  src/xmlsec_std.cpp
   src/token.cpp
   src/party.cpp
   src/ssf.cpp
@@ -77,7 +87,8 @@ target_include_directories(iya_wsfed
          $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated>
          $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(iya_wsfed PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads LibXml2::LibXml2)
+target_link_libraries(iya_wsfed PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads LibXml2::LibXml2
+  PRIVATE PkgConfig::IYA_LIBJWT PkgConfig::IYA_XMLSEC)
 if(IYA_WSFED_PEP)
   target_link_libraries(iya_wsfed PUBLIC iya::pep)
 endif()
@@ -219,6 +230,7 @@ set(CONCURRENCY_CASES
   concurrency_demo_revocation_ends_only_its_subject
   concurrency_demo_serves_users_in_parallel
   concurrency_demo_idle_client_does_not_block_others
+  ssf_repeated_member_refused
 )
 foreach(case ${CONCURRENCY_CASES})
   add_test(NAME ${case} COMMAND wsfed_concurrency ${case})
@@ -246,6 +258,28 @@ foreach(case ${SIG_VECTOR_CASES})
   add_test(NAME ${case} COMMAND wsfed_sig_vectors ${case})
 endforeach()
 set_tests_properties(CppSmoke PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+# The algorithm table (src/crypto_table.cpp): a row for every algorithm, what
+# each Iya row waits for, both providers at once from a barrier, and strict
+# base64url.
+add_executable(crypto_table_tests tests/crypto_table.cpp)
+target_include_directories(crypto_table_tests PRIVATE src tests)
+target_compile_definitions(crypto_table_tests PRIVATE SIG_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors"
+  OUTBOUND_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/outbound")
+target_link_libraries(crypto_table_tests PRIVATE iya_wsfed OpenSSL::Crypto Threads::Threads)
+set(CRYPTO_TABLE_CASES
+  TestEveryAlgorithmHasOneRow
+  TestEveryIyaRowNamesWhatItWaitsFor
+  TestStandardAndIyaRowsRunInParallel
+  TestNonCanonicalBase64urlIsRefused
+  TestPssSaltIsHashLength
+  TestDuplicateMemberNameIsRefused
+  TestDeepNestingIsRefused
+  TestXmlProviderRefusesAKeyItCannotUse
+  TestSignatureMethodWithAChildIsRefused)
+foreach(name ${CRYPTO_TABLE_CASES})
+  add_test(NAME ${name} COMMAND crypto_table_tests ${name})
+  set_tests_properties(${name} PROPERTIES TIMEOUT 300)
+endforeach()
 # What the relying party decrypts: tests/vectors/outbound/xmlenc (made by iya-sts's
 # encryption code), CBC, the metadata and the key rules (tests/outbound.cpp).
 add_executable(wsfed_outbound tests/outbound.cpp)

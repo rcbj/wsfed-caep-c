@@ -69,7 +69,7 @@ inline void append_utf8(std::string &out, unsigned code) {
 
 class JsonParser {
  public:
-  explicit JsonParser(std::string in) : s_(std::move(in)) {}
+  explicit JsonParser(std::string in, bool unique_names = false) : s_(std::move(in)), unique_names_(unique_names) {}
 
   Json parse() {
     skip();
@@ -96,9 +96,18 @@ class JsonParser {
  private:
   std::string s_;
   size_t i_ = 0;
+  int depth_ = 0;
+  // A JOSE header or claim set (parse_jose_json) refuses a member named
+  // twice. Configuration keeps its existing reading, the later member wins.
+  bool unique_names_ = false;
 
+  // JSON nesting is limited to 64 levels: deeper text is refused rather
+  // than recursed into.
+  static constexpr int kMaxDepth = 64;
+
+  // RFC 8259 section 2's four whitespace characters, and no others.
   void skip() {
-    while (i_ < s_.size() && std::isspace(static_cast<unsigned char>(s_[i_]))) i_++;
+    while (i_ < s_.size() && (s_[i_] == ' ' || s_[i_] == '\t' || s_[i_] == '\n' || s_[i_] == '\r')) i_++;
   }
   char peek() {
     skip();
@@ -112,8 +121,12 @@ class JsonParser {
 
   Json value() {
     char c = peek();
-    if (c == '{') return object();
-    if (c == '[') return array();
+    if (c == '{' || c == '[') {
+      if (++depth_ > kMaxDepth) fail("config", "JSON nesting is limited to 64 levels");
+      Json nested = c == '{' ? object() : array();
+      depth_--;
+      return nested;
+    }
     if (c == '"') {
       Json j;
       j.type = Json::String;
@@ -140,7 +153,16 @@ class JsonParser {
       std::string key = string();
       skip();
       if (getc() != ':') fail("config", "the configuration must be an object");
-      j.obj.emplace_back(key, value());
+      Json member = value();
+      // In a JOSE header or claim set a member named twice is refused (RFC
+      // 7515 section 5.2, RFC 7519 section 4), so no reader of the same text
+      // can see a different value.
+      if (unique_names_) {
+        for (const auto &field : j.obj) {
+          if (field.first == key) fail("config", "the configuration must be an object");
+        }
+      }
+      j.obj.emplace_back(std::move(key), std::move(member));
       skip();
       char c = getc();
       if (c == '}') break;
@@ -200,14 +222,17 @@ class JsonParser {
             break;
           case 'u': {
             unsigned code = hex4();
+            // A surrogate pair is one code point; a surrogate on its own is
+            // not a character and is refused.
             if (code >= 0xD800 && code <= 0xDBFF) {
-              if (i_ + 1 < s_.size() && s_[i_] == '\\' && s_[i_ + 1] == 'u') {
-                i_ += 2;
-                unsigned low = hex4();
-                if (low >= 0xDC00 && low <= 0xDFFF) {
-                  code = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
-                }
-              }
+              if (i_ + 1 >= s_.size() || s_[i_] != '\\' || s_[i_ + 1] != 'u')
+                fail("config", "the configuration must be an object");
+              i_ += 2;
+              unsigned low = hex4();
+              if (low < 0xDC00 || low > 0xDFFF) fail("config", "the configuration must be an object");
+              code = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+            } else if (code >= 0xDC00 && code <= 0xDFFF) {
+              fail("config", "the configuration must be an object");
             }
             append_utf8(out, code);
             break;
@@ -297,6 +322,12 @@ class JsonParser {
 
 inline Json parse_json(const std::string &text) {
   JsonParser p(text);
+  return p.parse();
+}
+
+// parse_json for a JOSE header or claim set: a member named twice is refused.
+inline Json parse_jose_json(const std::string &text) {
+  JsonParser p(text, true);
   return p.parse();
 }
 

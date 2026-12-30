@@ -64,6 +64,14 @@ inline std::vector<unsigned char> b64_decode(const std::string &in, bool url) {
         fail("signature", "the SET's value is not base64url");
       }
     }
+    // Decoded strictly: one character over a block, or non-zero unused
+    // trailing bits in the last one, is not base64url (RFC 7515 section 2),
+    // so a value has one spelling.
+    size_t rest = raw.size() % 4;
+    int last = raw.empty() ? 0 : b64_val(raw.back() == '-' ? '+' : raw.back() == '_' ? '/' : raw.back());
+    if (rest == 1 || (rest == 2 && (last & 0x0F) != 0) || (rest == 3 && (last & 0x03) != 0)) {
+      fail("signature", "the SET's value is not base64url");
+    }
   }
   while (raw.size() % 4) raw.push_back('=');
   std::vector<unsigned char> out;
