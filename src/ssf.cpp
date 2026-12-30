@@ -327,16 +327,6 @@ class SessionIndex {
     erase(found);
     return session;
   }
-  // Removes and returns id's session, whatever its subject.
-  std::optional<Session> take(const std::string &id) {
-    std::string slot = hash("wsfed-session-id", id);
-    std::lock_guard<std::mutex> lock(mu_);
-    auto found = sessions_.find(slot);
-    if (found == sessions_.end()) return std::nullopt;
-    std::optional<Session> session = open(slot, found->second);
-    erase(found);
-    return session;
-  }
   // Those of ids whose session began at or before cut_ms; one with no known
   // start time counts as covered.
   std::vector<std::string> created_at_or_before(const std::vector<std::string> &ids, int64_t cut_ms) {
@@ -770,10 +760,13 @@ struct SignalsReceiver::Impl {
     subject_call(true, session);
   }
 
-  void forget(const std::string &local_id) {
+  // False when the session was re-tracked under another subject eight times
+  // while being looked at: it is left in place (it may be a newer sign-in),
+  // and the caller fails the removal so the SET is delivered again.
+  bool forget(const std::string &local_id) {
     for (int attempt = 0; attempt < 8; attempt++) {
       auto seen = index.get(local_id);
-      if (!seen) return;
+      if (!seen) return true;
       std::string key = seen->subject_key();
       SubjectLocks::Held held(subject_locks, key);
       // Re-tracked under another subject since the look: look again.
@@ -783,18 +776,9 @@ struct SignalsReceiver::Impl {
       if (!taken->person.empty()) others = index.by_person(taken->person);
       else if (!taken->email.empty()) others = index.by_email(taken->email);
       if (others.empty()) subject_call(false, *taken);
-      return;
+      return true;
     }
-    // Re-tracked under another subject eight times while being looked at:
-    // the session still goes, whatever its subject now is.
-    note("warn", "ssf: a tracked session kept changing subject while being ended; it is removed anyway");
-    auto taken = index.take(local_id);
-    if (!taken) return;
-    SubjectLocks::Held held(subject_locks, taken->subject_key());
-    std::vector<std::string> others;
-    if (!taken->person.empty()) others = index.by_person(taken->person);
-    else if (!taken->email.empty()) others = index.by_email(taken->email);
-    if (others.empty()) subject_call(false, *taken);
+    return false;
   }
 
   void add_application_subject() {
@@ -1002,8 +986,15 @@ struct SignalsReceiver::Impl {
   // The clock tolerance a SET's time is given against a session's start.
   static constexpr int64_t kSignalClockToleranceMs = 60000;
 
+  // Thrown by handle when a removal must be tried again: the SET is neither
+  // acknowledged nor refused, so the transmitter delivers it again.
+  struct redeliver_set : std::runtime_error {
+    using std::runtime_error::runtime_error;
+  };
+
   void handle(const std::string &jti, const std::string &token) {
     const int64_t arrived_ms = now_ms();
+    bool redeliver = false;
     Json keyset = jwks(false);
     JwsVerified verified;
     try {
@@ -1097,15 +1088,19 @@ struct SignalsReceiver::Impl {
         // callback that throws cannot keep a row this receiver tracks.
         // Each on its own: one that fails is logged and the rest still go,
         // so on_end hears of every session already forgotten.
+        std::vector<std::string> forgotten;
         for (const auto &local : sessions) {
           try {
-            forget(local);
+            if (forget(local)) forgotten.push_back(local);
+            else redeliver = true;
           } catch (const std::exception &ex) {
             note("error", std::string("ssf: forgetting a tracked session failed: ") + ex.what());
           }
         }
+        // Only the sessions actually forgotten are ended by the application.
+        event.sessions = forgotten;
         try {
-          on_end(sessions, event);
+          on_end(forgotten, event);
         } catch (const std::exception &ex) {
           note("error", "ssf: onEndSessions threw for " + event_type_name(event.type) + " (SET " + jti +
                             " is still acknowledged): " + ex.what());
@@ -1125,6 +1120,7 @@ struct SignalsReceiver::Impl {
         }
       }
     }
+    if (redeliver) throw redeliver_set("a tracked session kept changing subject while being ended");
   }
 
   static std::string event_type_name(const std::string &type) { return type; }
@@ -1179,6 +1175,10 @@ struct SignalsReceiver::Impl {
           handle(kv.first, text);
           std::lock_guard<std::mutex> lock(mu);
           ack.push_back(kv.first);
+        } catch (const redeliver_set &ex) {
+          // Neither acknowledged nor refused: delivered again. Logged once
+          // per delivery.
+          note("error", "ssf: SET " + kv.first + " is not acknowledged and will be delivered again: " + ex.what());
         } catch (const failure &ex) {
           note("warn", "ssf: SET " + kv.first + " refused: " + ex.what());
           std::string code = ex.code == "signature" ? "invalid_key" : "invalid_request";
