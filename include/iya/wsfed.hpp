@@ -236,6 +236,7 @@ class SignalsReceiver {
     int64_t removal_retry_sec = 900;
     // An event ends only sessions tracked at or before the earliest of its
     // iat, its first failed delivery and this delivery, plus this. Default 60.
+    // From 0 to 3600; anything else fails configuration.
     int64_t retry_clock_tolerance_sec = 60;
 #if IYA_WSFED_PEP
     // Non-owning. Events and the application subject are asked only when
