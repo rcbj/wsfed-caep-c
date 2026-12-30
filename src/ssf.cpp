@@ -206,8 +206,11 @@ class SubjectLocks {
 // held only in memory, and found by HMAC-SHA-256 of its id, person, email and
 // IdP session, never by the values. A row idle for idle_ms or older than
 // absolute_ms (0 is off) is gone at the next read.
-// Test only: take_if loses every race (test_take_if_always_loses).
+#ifdef IYA_WSFED_TEST_HOOKS
+// Test only: take_if loses every race (test_take_if_always_loses). Built
+// only with the tests, so no shipped library carries it.
 std::atomic<bool> g_take_if_always_loses{false};
+#endif
 
 class SessionIndex {
   struct Held {
@@ -324,7 +327,9 @@ class SessionIndex {
   // Removes and returns id's session only while its subject key is still key.
   // The test hook (take_if_always_loses) makes it lose every time.
   std::optional<Session> take_if(const std::string &id, const std::string &key) {
+#ifdef IYA_WSFED_TEST_HOOKS
     if (g_take_if_always_loses.load()) return std::nullopt;
+#endif
     std::string slot = hash("wsfed-session-id", id);
     std::lock_guard<std::mutex> lock(mu_);
     auto found = sessions_.find(slot);
@@ -464,7 +469,9 @@ const std::vector<std::string> &default_ending() {
 
 }  // namespace
 
+#ifdef IYA_WSFED_TEST_HOOKS
 void test_take_if_always_loses(bool on) { g_take_if_always_loses.store(on); }
+#endif
 
 const std::map<std::string, std::string> &EventCatalog() { return event_map(); }
 
@@ -773,13 +780,15 @@ struct SignalsReceiver::Impl {
     subject_call(true, session);
   }
 
-  // False when the session was re-tracked under another subject eight times
-  // while being looked at: it is left in place (it may be a newer sign-in),
-  // and the caller fails the removal so the SET is delivered again.
-  bool forget(const std::string &local_id) {
+  // kRemoved, or kNotThere (nothing to remove), or kLost when the session
+  // was re-tracked under another subject eight times while being looked at:
+  // it is left in place (it may be a newer sign-in), and the caller fails
+  // the removal so the SET is delivered again.
+  enum class Forgot { kRemoved, kNotThere, kLost };
+  Forgot forget(const std::string &local_id) {
     for (int attempt = 0; attempt < 8; attempt++) {
       auto seen = index.get(local_id);
-      if (!seen) return true;
+      if (!seen) return Forgot::kNotThere;
       std::string key = seen->subject_key();
       SubjectLocks::Held held(subject_locks, key);
       // Re-tracked under another subject since the look: look again.
@@ -789,9 +798,9 @@ struct SignalsReceiver::Impl {
       if (!taken->person.empty()) others = index.by_person(taken->person);
       else if (!taken->email.empty()) others = index.by_email(taken->email);
       if (others.empty()) subject_call(false, *taken);
-      return true;
+      return Forgot::kRemoved;
     }
-    return false;
+    return Forgot::kLost;
   }
 
   void add_application_subject() {
@@ -997,7 +1006,7 @@ struct SignalsReceiver::Impl {
   }
 
   // The clock tolerance a SET's time is given against a session's start.
-  static constexpr int64_t kSignalClockToleranceMs = 60000;
+  int64_t clock_tolerance_ms = 60000;
 
   // Thrown by handle when a removal must be tried again: the SET is neither
   // acknowledged nor refused, so the transmitter delivers it again.
@@ -1091,13 +1100,20 @@ struct SignalsReceiver::Impl {
       // Only sessions that began at or before the event (the earlier of its
       // iat and its arrival, plus the clock tolerance) are ended: a SET that
       // arrives late does not end a sign-in made after it.
+      // The first failed delivery of this SET too: a redelivery must not
+      // widen what it ends to sign-ins made since.
       int64_t since_ms = arrived_ms;
+      {
+        std::lock_guard<std::mutex> lock(mu);
+        auto first = first_failure.find(jti);
+        if (first != first_failure.end() && first->second < since_ms) since_ms = first->second;
+      }
       if (const Json *iat = payload.get("iat")) {
         double n = 0;
         if (iat->type == Json::Number && json_as_float(*iat, n) && n > 0 && n * 1000 < static_cast<double>(since_ms))
           since_ms = static_cast<int64_t>(n * 1000);
       }
-      const int64_t cut_ms = since_ms + kSignalClockToleranceMs;
+      const int64_t cut_ms = since_ms + clock_tolerance_ms;
       auto sessions = index.created_at_or_before(sessions_for(event_kv.first, subject), cut_ms);
       bool ends = false;
       {
@@ -1125,8 +1141,10 @@ struct SignalsReceiver::Impl {
         std::vector<std::string> left;
         for (const auto &local : sessions) {
           try {
-            if (forget(local)) forgotten.push_back(local);
-            else left.push_back(local);
+            // Only what this removed is told to on_end.
+            Forgot done = forget(local);
+            if (done == Forgot::kRemoved) forgotten.push_back(local);
+            else if (done == Forgot::kLost) left.push_back(local);
           } catch (const std::exception &ex) {
             note("error", std::string("ssf: forgetting a tracked session failed: ") + ex.what());
             left.push_back(local);
@@ -1219,17 +1237,22 @@ struct SignalsReceiver::Impl {
     int64_t lifetime_ms = index.absolute_lifetime_ms();
     if (lifetime_ms <= 0) lifetime_ms = 2592000LL * 1000;
     int64_t deadline = first + removal_retry_ms + lifetime_ms + 60000;
+    size_t dropped = 0;
     {
       std::lock_guard<std::mutex> lock(mu);
       for (auto &one : failed) {
         one.deadline_ms = deadline;
         while (local_retry.size() >= kFailuresMax) {
           local_retry.pop_front();
-          note("error", "ssf: the local list of removals to retry is full; the oldest was dropped");
+          dropped++;
         }
         local_retry.push_back(std::move(one));
       }
     }
+    // Logged after mu is released: the log callback is the application's.
+    if (dropped > 0)
+      note("error", "ssf: the local list of removals to retry is full; the oldest " + itoa_i(static_cast<long long>(dropped)) +
+                        " were dropped");
     forget_failure(jti);
     note("error", "ssf: a tracked session a Shared Signals event ends could not be removed for " +
                       itoa_i(removal_retry_ms / 1000) + " s; the SET is refused and the removal is retried on every poll");
@@ -1266,8 +1289,9 @@ struct SignalsReceiver::Impl {
       std::vector<std::string> left;
       for (const auto &local : covered) {
         try {
-          if (forget(local)) forgotten.push_back(local);
-          else left.push_back(local);
+          Forgot done = forget(local);
+          if (done == Forgot::kRemoved) forgotten.push_back(local);
+          else if (done == Forgot::kLost) left.push_back(local);
         } catch (const std::exception &ex) {
           note("error", std::string("ssf: forgetting a tracked session failed: ") + ex.what());
           left.push_back(local);
@@ -1485,6 +1509,8 @@ SignalsReceiver::SignalsReceiver(std::string transmitter, EndFn on_end, Options 
     constexpr int64_t kMaxSec = std::numeric_limits<int64_t>::max() / 4000;
     int64_t bound = options.removal_retry_sec < 0 ? 0 : std::min(options.removal_retry_sec, kMaxSec);
     impl_->removal_retry_ms = bound * 1000;
+    int64_t tolerance = options.retry_clock_tolerance_sec < 0 ? 0 : std::min(options.retry_clock_tolerance_sec, kMaxSec);
+    impl_->clock_tolerance_ms = tolerance * 1000;
   }
   if (options.poll_interval_ms > 0) impl_->poll_interval_ms = options.poll_interval_ms;
   if (options.max_events > 0) impl_->max_events = options.max_events;

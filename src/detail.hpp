@@ -37,8 +37,10 @@ HttpResult http_send(const std::string &method, const std::string &url,
 
 std::string itoa_i(long long n);
 int64_t now_ms();
+#ifdef IYA_WSFED_TEST_HOOKS
 // Test only: the session index's compare-and-take loses every race.
 void test_take_if_always_loses(bool on);
+#endif
 bool parse_instant(const std::string &value, const std::string &what, int64_t &ms_out);
 std::string iso_time(int64_t ms);
 std::string random_hex(size_t nbytes);

@@ -54,7 +54,7 @@ COPY cmake cmake
 COPY include include
 COPY src src
 COPY tests tests
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DIYA_WSFED_PEP=ON \
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DIYA_WSFED_PEP=ON -DIYA_WSFED_BUILD_TESTS=OFF \
  && cmake --build build --target wsfed-caep wsfed-demo \
  && cmake --install build \
  && apt-get purge -y build-essential cmake pkg-config libssl-dev libxml2-dev libjansson-dev \

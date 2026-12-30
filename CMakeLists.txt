@@ -142,6 +142,8 @@ install(TARGETS wsfed-caep wsfed-demo RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR
 endif()
 
 if(IYA_WSFED_BUILD_TESTS)
+  # The test hooks (src/detail.hpp) exist only in a build with the tests.
+  target_compile_definitions(iya_wsfed PRIVATE IYA_WSFED_TEST_HOOKS)
 add_executable(wsfed_tests tests/harness.c tests/suite.c tests/cases.c tests/trust.c)
 target_link_libraries(wsfed_tests PRIVATE iya_wsfed_demo iya_wsfed OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 target_include_directories(wsfed_tests PRIVATE include)
@@ -222,6 +224,7 @@ endforeach()
 # The concurrency suite (tests/concurrency.cpp): one ctest per concurrency_* case.
 add_executable(wsfed_concurrency tests/concurrency.cpp)
 target_link_libraries(wsfed_concurrency PRIVATE iya_wsfed_demo iya_wsfed OpenSSL::Crypto Threads::Threads)
+target_compile_definitions(wsfed_concurrency PRIVATE IYA_WSFED_TEST_HOOKS)
 target_include_directories(wsfed_concurrency PRIVATE include ${CMAKE_CURRENT_SOURCE_DIR}/src)
 set(CONCURRENCY_CASES
   concurrency_receiver_destroyed_from_its_own_handler
@@ -242,6 +245,7 @@ set(CONCURRENCY_CASES
   tc_concurrency_sealed_index
   ssf_repeated_member_refused
   ssf_lost_take_is_a_removal_failure
+  ssf_redelivery_keeps_sign_in_after_first_failure
 )
 foreach(case ${CONCURRENCY_CASES})
   add_test(NAME ${case} COMMAND wsfed_concurrency ${case})

@@ -167,12 +167,13 @@ class Transmitter {
 
   std::string base;
 
-  // Queues a SET; returns its jti.
-  std::string put(const std::string &event_uri, const std::string &sub_json) {
+  // Queues a SET; returns its jti. with_iat false: a SET with no iat.
+  std::string put(const std::string &event_uri, const std::string &sub_json, bool with_iat = true) {
     std::string jti = random_id();
     std::string header = "{\"alg\":\"RS256\",\"typ\":\"secevent+jwt\"}";
-    std::string payload = "{\"iss\":\"" + base + "\",\"aud\":\"my-app\",\"jti\":\"" + jti + "\",\"iat\":" +
-                          std::to_string(static_cast<long long>(std::time(nullptr))) + ",\"sub_id\":" +
+    std::string payload = "{\"iss\":\"" + base + "\",\"aud\":\"my-app\",\"jti\":\"" + jti + "\"" +
+                          (with_iat ? ",\"iat\":" + std::to_string(static_cast<long long>(std::time(nullptr))) : std::string()) +
+                          ",\"sub_id\":" +
                           sub_json + ",\"events\":{\"" + event_uri + "\":{\"event_timestamp\":1}}}";
     std::string input = iya::wsfed::b64url_encode(reinterpret_cast<const unsigned char *>(header.data()), header.size()) + "." +
                         iya::wsfed::b64url_encode(reinterpret_cast<const unsigned char *>(payload.data()), payload.size());
@@ -649,6 +650,42 @@ void ssf_lost_take_is_a_removal_failure() {
   }
 }
 
+// A redelivery of a SET with no iat ends only sessions tracked before its
+// first failed delivery: a sign-in made since is kept.
+void ssf_redelivery_keeps_sign_in_after_first_failure() {
+  Transmitter tx;
+  std::mutex ended_mu;
+  std::vector<std::string> ended;
+  SignalsReceiver::Options options = quiet_options(600000, false);
+  options.retry_clock_tolerance_sec = 0;
+  SignalsReceiver receiver(
+      tx.base,
+      [&](const std::vector<std::string> &sessions, const SignalEvent &) {
+        std::lock_guard<std::mutex> lock(ended_mu);
+        ended.insert(ended.end(), sessions.begin(), sessions.end());
+      },
+      options);
+  receiver.Start();
+  receiver.Track("R-before", "n", "", "", "urn:uuid:rita", "");
+  iya::wsfed::test_take_if_always_loses(true);
+  std::string jti = tx.put("https://schemas.openid.net/secevent/risc/event-type/account-disabled",
+                           "{\"format\":\"iss_sub\",\"iss\":\"" + tx.base + "\",\"sub\":\"urn:uuid:rita\"}", false);
+  receiver.PollOnce();  // the first failure
+  iya::wsfed::test_take_if_always_loses(false);
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  receiver.Track("R-after", "n", "", "", "urn:uuid:rita", "");
+  receiver.PollOnce();  // the redelivery
+  receiver.PollOnce();
+  expect(!receiver.IsTracked("R-before"), "the redelivery ends the earlier sign-in");
+  expect(receiver.IsTracked("R-after"), "a sign-in after the first failure is kept");
+  expect(!tx.pending(jti), "the SET is acknowledged once applied");
+  {
+    std::lock_guard<std::mutex> lock(ended_mu);
+    expect(ended == std::vector<std::string>{"R-before"}, "on_end hears only of the session removed");
+  }
+  receiver.Stop();
+}
+
 // --- finding: the C getters return per-call copies -------------------------
 
 int c_end_ok(const iya_wsfed_event *, void *, char *, size_t) { return 0; }
@@ -981,6 +1018,7 @@ const Case kCases[] = {
     {"tc_concurrency_sealed_index", tc_concurrency_sealed_index},
     {"ssf_repeated_member_refused", ssf_repeated_member_refused},
     {"ssf_lost_take_is_a_removal_failure", ssf_lost_take_is_a_removal_failure},
+    {"ssf_redelivery_keeps_sign_in_after_first_failure", ssf_redelivery_keeps_sign_in_after_first_failure},
 };
 
 }  // namespace
